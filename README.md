@@ -1,4 +1,5 @@
 # SoundEnhance
+<<<<<<< HEAD
 
 SoundEnhance is an Android app that applies a system-wide loudness boost and crisp audio clarity EQ. It is designed for phone speakers and connected Bluetooth or wired audio devices.
 
@@ -19,3 +20,6 @@ SoundEnhance is an Android app that applies a system-wide loudness boost and cri
 ## Build and run
 
 Open the project in Android Studio and run the `app` configuration on a device or emulator.
+=======
+Amplify Device Sound WIth Clarify Lifting
+>>>>>>> 93a741b5b27ab83d04d7e0dce736c164d9d22fcb
