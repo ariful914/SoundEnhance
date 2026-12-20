@@ -6,201 +6,453 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
-import android.database.ContentObserver
-import android.net.Uri
+import android.content.SharedPreferences
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.MutableLiveData
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
-import android.os.Build
+import android.database.ContentObserver
+import android.provider.Settings
+import android.media.AudioPlaybackConfiguration
+import android.os.HandlerThread
+import android.util.Log
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
-import android.provider.Settings
 import androidx.core.content.edit
-
-enum class AudioRoute {
-    SPEAKER, BLUETOOTH, WIRED;
-
-    companion object {
-        fun current(am: AudioManager): AudioRoute {
-            val types = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.toSet()
-            val bt = buildSet {
-                add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
-                add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-                if (Build.VERSION.SDK_INT >= 31) {
-                    add(AudioDeviceInfo.TYPE_BLE_HEADSET)
-                    add(AudioDeviceInfo.TYPE_BLE_SPEAKER)
-                }
-            }
-            val wired = setOf(
-                AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_USB_HEADSET
-            )
-            return when {
-                types.any { it in wired } -> WIRED
-                types.any { it in bt } -> BLUETOOTH
-                else -> SPEAKER
-            }
-        }
-    }
-}
 
 class VolumeBoostService : Service() {
     private lateinit var audioManager: AudioManager
     private var enhancer: LoudnessEnhancer? = null
     private var dynamics: DynamicsProcessing? = null
-    private var requestedMb = 0
-    private var effectStarted = false
+    private val prefs by lazy { getSharedPreferences(MainActivity.PREFERENCES, MODE_PRIVATE) }
+    private val main = Handler(Looper.getMainLooper())
+    private val handler = Handler(audioThread.looper)
+    private var foreground = false
+    private var lastSubmitted: EngineStatus? = null
+    private var route: AudioRoute? = null
+    private var appliedMb = 0
+    private var targetMb = 0
+    private var fallback = false
+    private var original = false
+    private var volume = 0.5f
+    private val appliedBands = AppliedBands()
+    private var playing = false
 
-    private val volumeObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean, uri: Uri?) {
-            if (uri == null || uri == MUSIC_VOLUME_URI) applyProfile()
+    private fun updatePlayback() {
+        val active = audioManager.isMusicActive
+        if (active != playing) {
+            playing = active
+            livePlayback.postValue(active)
         }
     }
 
+    private fun mediaVolume(): Float {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        return if (max > 0) audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max else 0.5f
+    }
+
+    private val volumeChange = Runnable {
+        if (started && !original && !fallback) {
+            val current = mediaVolume()
+            if (current != volume) {
+                volume = current
+                if (!ramping) ramp.run()
+            }
+        }
+    }
+    private val volumeObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            if (!started || original || fallback) return
+            handler.removeCallbacks(volumeChange)
+            handler.postDelayed(volumeChange, 120)
+        }
+    }
+
+    private val playback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+            if (started) {
+                handler.removeCallbacks(monitor)
+                handler.postDelayed(monitor, 250)
+            }
+        }
+    }
+
+    private val applySavedGain = Runnable {
+        val output = route ?: return@Runnable
+        if (!started || original) return@Runnable
+        val requested = output.savedDb(prefs) * 100
+        targetMb = if (fallback) fallbackGainMb(requested) else requested
+        if (!ramping && appliedMb != targetMb) ramp.run()
+    }
+
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key?.startsWith("boost_db_") == true) {
+            handler.removeCallbacks(applySavedGain)
+            handler.post(applySavedGain)
+        }
+    }
+
+    // Output selection can change without a device being plugged in or removed.
+    private val monitor = object : Runnable {
+        override fun run() {
+            if (!started) return
+            val current = AudioRoute.current(audioManager)
+            if (!original) updatePlayback()
+            if (current != route) {
+                refresh(current)
+                if (!original) handler.postDelayed(this, 4000L)
+                return
+            }
+            if (original) return
+            if (!playing) return
+            val effect = if (fallback) enhancer else dynamics
+            val healthy = runCatching {
+                effect?.let { it.hasControl() && it.enabled } == true
+            }
+                .getOrDefault(defaultValue = false)
+            if (!healthy && !ramping) {
+                releaseEffects()
+                appliedMb = 0
+                refresh(current)
+            } else volumeChange.run()
+            handler.postDelayed(this, if (dynamics == null && enhancer == null) 30000L else 4000L)
+        }
+    }
+    private var ramping = false
+    private var configuredRoute: AudioRoute? = null
+    private var started = false
+
     private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = applyProfile()
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = applyProfile()
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { if (started) checkRoute() }
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { if (started) checkRoute() }
+    }
+
+    private fun checkRoute() {
+        val current = AudioRoute.current(audioManager)
+        if (current != route) refresh(current)
+        if (!original) {
+            handler.removeCallbacks(monitor)
+            handler.postDelayed(monitor, 500)
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         createNotificationChannel()
-        audioManager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
-        contentResolver.registerContentObserver(MUSIC_VOLUME_URI, false, volumeObserver)
+        audioManager.registerAudioDeviceCallback(deviceCallback, handler)
+        audioManager.registerAudioPlaybackCallback(playback, handler)
+        contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volumeObserver)
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            getSharedPreferences(MainActivity.PREFERENCES, MODE_PRIVATE)
-                .edit { putBoolean(MainActivity.KEY_ENABLED, false) }
+        val manager = getSystemService(NotificationManager::class.java)
+        val action = intent?.action
+        if (action == ACTION_STOP) {
+            manager.notify(PAUSED_ID, buildNotification("Enhancement off", paused = true))
+            prefs.edit { putBoolean(MainActivity.KEY_ENABLED, false) }
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val preferences = getSharedPreferences(MainActivity.PREFERENCES, MODE_PRIVATE)
-        if (!preferences.getBoolean(MainActivity.KEY_ENABLED, true)) {
+        if (action == ACTION_ENABLE) prefs.edit { putBoolean(MainActivity.KEY_ENABLED, true) }
+        if (!prefs.getBoolean(MainActivity.KEY_ENABLED, false)) {
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
 
-        requestedMb = intent?.getIntExtra(MainActivity.EXTRA_BOOST_MILLIBELS, -1)
-            ?.takeIf { it >= 0 } ?: persistedGainMillibels()
-
-        startForeground(NOTIFICATION_ID, buildNotification(0, false))
-        applyProfile()
+        manager.cancel(PAUSED_ID)
+        when (action) {
+            ACTION_ORIGINAL -> prefs.edit { putBoolean(KEY_ORIGINAL, true) }
+            ACTION_ENHANCED, ACTION_ENABLE -> prefs.edit { putBoolean(KEY_ORIGINAL, false) }
+        }
+        if (!foreground) {
+            try {
+                startForeground(NOTIFICATION_ID, buildNotification("Starting audio effects…"))
+                foreground = true
+            } catch (failure: RuntimeException) {
+                if (failure !is SecurityException && failure !is IllegalStateException) throw failure
+                prefs.edit { putBoolean(MainActivity.KEY_ENABLED, false) }
+                stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
+        }
+        val bypass = prefs.getBoolean(KEY_ORIGINAL, false)
+        handler.post {
+            if (!bypass && (!started || original)) updatePlayback()
+            original = bypass
+            started = true
+            val output = AudioRoute.current(audioManager)
+            if (action == ACTION_DOWN || action == ACTION_UP) {
+                val delta = if (action == ACTION_UP) 1 else -1
+                val saved = output.savedDb(prefs)
+                val current = if (fallback && route == output) fallbackGainMb(saved * 100) / 100 else saved
+                prefs.edit { putInt(output.key, output.limit(current + delta)) }
+                if (route == output && (enhancer != null || dynamics != null)) return@post
+            }
+            handler.removeCallbacks(monitor)
+            if (!original) handler.postDelayed(monitor, 4000)
+            if (action == null && route == output && !original &&
+                (dynamics != null || enhancer != null)
+            ) {
+                applySavedGain.run()
+            } else {
+                refresh(output)
+            }
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        foreground = false
+        main.removeCallbacksAndMessages(null)
+        audioManager.unregisterAudioPlaybackCallback(playback)
         contentResolver.unregisterContentObserver(volumeObserver)
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        liveStatus.value = null
+        audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        handler.removeCallbacksAndMessages(null)
+        handler.post {
+            started = false
+            if (playing) livePlayback.postValue(false)
+            handler.removeCallbacksAndMessages(null)
+            releaseEffects()
+        }
+        super.onDestroy()
+    }
+
+    private fun releaseEffects() {
         runCatching { enhancer?.enabled = false }
         runCatching { enhancer?.release() }
         enhancer = null
         runCatching { dynamics?.enabled = false }
         runCatching { dynamics?.release() }
         dynamics = null
-        super.onDestroy()
+        configuredRoute = null
+        fallback = false
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun applyProfile() {
-        val route = AudioRoute.current(audioManager)
-        val capMb = if (route == AudioRoute.SPEAKER) SPEAKER_CAP_MB else MainActivity.MAX_BOOST_DB * 100
-        val gainMb = requestedMb.coerceIn(0, capMb)
-
-        effectStarted = if (gainMb == 0) {
-            disableEffects()
-            true
-        } else {
-            configureDynamics(gainMb, route) || configureLoudnessEnhancer(gainMb)
+    private fun refresh(output: AudioRoute = AudioRoute.current(audioManager)) {
+        handler.removeCallbacks(ramp)
+        if (original) {
+            ramping = false
+            releaseEffects()
+            route = output
+            appliedMb = 0
+            publish(output, "Original • PureWave bypassed")
+            return
         }
+        volume = mediaVolume()
+        if (route != output) {
+            route = output
+            appliedMb = 0
+            fallback = false
+        }
+        val requested = output.savedDb(prefs) * 100
+        targetMb = if (fallback) fallbackGainMb(requested) else requested
+        ramp.run()
+    }
 
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(gainMb, effectStarted))
+    private val ramp = object : Runnable {
+        override fun run() {
+            val output = route ?: return
+            ramping = false
+            var next = nextGainMb(appliedMb, targetMb)
+            if ((!fallback || next == 0) && configureDynamics(next, output)) {
+                fallback = false
+            } else if (configureLoudnessEnhancer(fallbackGainMb(next))) {
+                next = fallbackGainMb(next)
+                targetMb = fallbackGainMb(targetMb)
+                fallback = true
+            } else {
+                releaseEffects()
+                appliedMb = 0
+                publish(output, "Audio effects unavailable")
+                return
+            }
+            appliedMb = next
+            if (next != targetMb) {
+                ramping = true
+                handler.postDelayed(this, 16)
+                return
+            }
+            val boost = "+${next / 100} dB"
+            val message = if (fallback) {
+                "Boost only $boost • +3 dB limit • EQ unavailable"
+            } else {
+                val input = output.profile.inputGain(next).toInt()
+                val sign = if (input > 0) "+" else ""
+                "Crystal EQ • Boost $boost • Input $sign$input dB"
+            }
+            publish(output, message)
+        }
+    }
+
+    private fun publish(output: AudioRoute, message: String) {
+        val status = EngineStatus(output, message, dynamics != null || enhancer != null, original)
+        if (lastSubmitted == status) return
+        lastSubmitted = status
+        val notification = buildNotification(message, output)
+        main.post {
+            if (!foreground || liveStatus.value == status) return@post
+            liveStatus.value = status
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun configureLoudnessEnhancer(gainMb: Int): Boolean = runCatching {
         runCatching { dynamics?.enabled = false }
         val effect = enhancer ?: LoudnessEnhancer(0).also { enhancer = it }
+        check(effect.hasControl())
         effect.setTargetGain(gainMb)
-        effect.enabled = true
+        if (!effect.enabled) effect.enabled = true
         effect.enabled
-    }.getOrDefault(false)
-
-    private fun disableEffects() {
-        runCatching { dynamics?.enabled = false }
-        runCatching { enhancer?.enabled = false }
-    }
+    }.onFailure { Log.w("PureWave", "Boost unavailable", it) }.getOrDefault(false)
 
     private fun configureDynamics(gainMb: Int, route: AudioRoute): Boolean {
+        val profile = route.profile
         return runCatching {
-            val dp = dynamics ?: run {
-                val config = DynamicsProcessing.Config.Builder(
+            val dp = dynamics ?: DynamicsProcessing(
+                0,
+                0,
+                DynamicsProcessing.Config.Builder(
                     DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                    2, true, 3, false, 0, false, 0, true
-                ).build()
-                config.setLimiterAllChannelsTo(
-                    DynamicsProcessing.Limiter(true, true, 0, 1f, 80f, 20f, -3f, 0f)
-                )
-                DynamicsProcessing(0, 0, config).also { dynamics = it }
+                    2,
+                    true,
+                    profile.gains.size,
+                    false,
+                    0,
+                    false,
+                    0,
+                    true,
+                ).apply {
+                    setLimiterAllChannelsTo(
+                        DynamicsProcessing.Limiter(
+                            true,
+                            true,
+                            0,
+                            1f,
+                            80f,
+                            20f,
+                            -1f,
+                            0f,
+                        ),
+                    )
+                }.build()
+            ).also { dynamics = it }
+
+            val initializing = configuredRoute != route
+            if (initializing) {
+                check(dp.hasControl())
+                dp.enabled = false
             }
-            val speakerProfile = route == AudioRoute.SPEAKER
-            dp.setPreEqBandAllChannelsTo(0, DynamicsProcessing.EqBand(true, 250f, 0f))
-            dp.setPreEqBandAllChannelsTo(1, DynamicsProcessing.EqBand(true, 3_500f, if (speakerProfile) 1.5f else 0f))
-            dp.setPreEqBandAllChannelsTo(2, DynamicsProcessing.EqBand(true, 18_000f, 0f))
-            dp.setInputGainAllChannelsTo(gainMb / 100f)
-            dp.enabled = true
-            runCatching { enhancer?.enabled = false }
-            dp.enabled
-        }.getOrDefault(false)
+            // Only send changed bands across the audio service boundary.
+            appliedBands.update(profile, gainMb, volume, initializing) { index, gain ->
+                dp.setPreEqBandAllChannelsTo(
+                    index,
+                    DynamicsProcessing.EqBand(
+                        true,
+                        CrystalProfile.upperHz[index],
+                        gain,
+                    ),
+                )
+            }
+            if (initializing || gainMb != appliedMb) {
+                dp.setInputGainAllChannelsTo(profile.inputGain(gainMb))
+            }
+            if (initializing || gainMb == targetMb) {
+                runCatching { enhancer?.enabled = false }
+                runCatching { enhancer?.release() }
+                enhancer = null
+                if (!dp.enabled) dp.enabled = true
+                check(dp.hasControl() && dp.enabled)
+                configuredRoute = route
+            }
+            true
+        }.getOrElse {
+            Log.w("PureWave", "Crystal EQ unavailable on $route", it)
+            configuredRoute = null
+            runCatching { dynamics?.enabled = false }
+            runCatching { dynamics?.release() }
+            dynamics = null
+            false
+        }
     }
 
-    private fun persistedGainMillibels(): Int =
-        getSharedPreferences(MainActivity.PREFERENCES, MODE_PRIVATE)
-            .getInt(MainActivity.KEY_BOOST_DB, MainActivity.DEFAULT_BOOST_DB) * 100
-
-    private fun buildNotification(gainMillibels: Int = persistedGainMillibels(), effectAvailable: Boolean = true): Notification {
+    private fun buildNotification(status: String, output: AudioRoute? = null, paused: Boolean = false): Notification {
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stop = PendingIntent.getService(
-            this, 1,
-            Intent(this, VolumeBoostService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        fun command(action: String): PendingIntent {
+            val intent = Intent(this, VolumeBoostService::class.java).setAction(action)
+            return if (action == ACTION_ENABLE) {
+                PendingIntent.getForegroundService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            } else PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        }
+        val available = output != null && (dynamics != null || enhancer != null)
+        val title = when {
+            !available -> status
+            fallback -> "Boost only • EQ unavailable"
+            else -> "Crystal EQ • Active"
+        }
+        val detail = output?.let {
+            if (available) "${it.label}  •  +${appliedMb / 100} dB" else it.label
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
-            .setContentTitle("Volume boost is on")
-            .setContentText(
-                if (!effectAvailable) "Audio boost is unavailable on this device"
-                else "Audio boost: +${gainMillibels / 100} dB"
-            )
+            .setSmallIcon(R.drawable.ic_pulse)
+            .setColor(0xff52e5ff.toInt())
+            .setContentTitle(title)
+            .setContentText(detail)
             .setContentIntent(openApp)
-            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setOngoing(!paused)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, "Turn off", stop)
+            .apply {
+                if (paused) {
+                    addAction(0, "Turn on", command(ACTION_ENABLE))
+                } else {
+                    if (output != null && original) addAction(0, "Enhanced", command(ACTION_ENHANCED))
+                    if (available && appliedMb > 0) addAction(0, "−1 dB", command(ACTION_DOWN))
+                    addAction(0, "Turn off", command(ACTION_STOP))
+                    if (available && appliedMb < (if (fallback) fallbackGainMb(output.maxDb * 100) else output.maxDb * 100)) {
+                        addAction(0, "+1 dB", command(ACTION_UP))
+                    }
+                }
+            }
             .build()
     }
 
     private fun createNotificationChannel() {
-        val channel = NotificationChannel(CHANNEL_ID, "Volume boost", NotificationManager.IMPORTANCE_LOW)
+        val channel = NotificationChannel(CHANNEL_ID, getString(R.string.engine_name), NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
     companion object {
-        private val MUSIC_VOLUME_URI: Uri = Settings.System.getUriFor("volume_music")
+        // Serialize teardown and initialization even across rapid service restarts.
+        private val audioThread by lazy { HandlerThread("PureWaveAudio").apply { start() } }
+        internal const val KEY_ORIGINAL = "original_mode"
         private const val CHANNEL_ID = "volume_boost"
         private const val NOTIFICATION_ID = 10
-        private const val SPEAKER_CAP_MB = 500
+        private val livePlayback = MutableLiveData(false)
+        internal val playbackActive: LiveData<Boolean> get() = livePlayback
+        private val liveStatus = MutableLiveData<EngineStatus?>()
+        internal val status: LiveData<EngineStatus?> get() = liveStatus
+        private const val PAUSED_ID = 11
+        private const val ACTION_ENABLE = "com.arif.soundenhance.action.ENABLE"
+        private const val ACTION_DOWN = "com.arif.soundenhance.action.DOWN"
+        private const val ACTION_UP = "com.arif.soundenhance.action.UP"
+        const val ACTION_ORIGINAL = "com.arif.soundenhance.action.ORIGINAL"
+        const val ACTION_ENHANCED = "com.arif.soundenhance.action.ENHANCED"
         private const val ACTION_STOP = "com.arif.soundenhance.action.STOP_BOOST"
     }
 }

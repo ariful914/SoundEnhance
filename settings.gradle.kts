@@ -22,6 +22,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SoundEnhance"
+rootProject.name = "PureWave"
 include(":app")
  

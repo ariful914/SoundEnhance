@@ -1,25 +1,24 @@
-# SoundEnhance
-<<<<<<< HEAD
+# PureWave
 
-SoundEnhance is an Android app that applies a system-wide loudness boost and crisp audio clarity EQ. It is designed for phone speakers and connected Bluetooth or wired audio devices.
+PureWave applies available Android audio effects to the device output mix. Effect support and routing can vary by Android version and device manufacturer, so results may differ between devices.
 
-## App controls & features
+## Controls
 
-- **Boost level:** Slider from 0 dB to +7 dB with presets (+1 dB, +3 dB, +5 dB, +7 dB). Loudness is controlled via `LoudnessEnhancer` and `DynamicsProcessing` with automatic system volume headroom tapering.
-- **Crisp Audio Clarity:** Built-in intelligent Equalizer trimming low-mid mud and lifting treble presence for crystal-clear vocals and music.
-- **Keep boost on:** Starts or stops the background foreground audio service. An ongoing notification displays the current boost level, with a quick **Turn off** action.
-- **Audio output status:** Automatically detects whether Phone speaker, Bluetooth headset, or Wired headphones are connected.
+- **Boost level:** Choose 0–7 dB, with presets at +1, +3, +5, and +7 dB. The phone speaker is capped at +5 dB.
+- **Crystal EQ:** Applies an output-specific tone profile when `DynamicsProcessing` is available. The service falls back to loudness boost only when the EQ effect cannot be used.
+- **Sound enhancement:** Starts or stops the foreground service. Its ongoing notification shows the current status and provides boost adjustment and turn-off actions.
+- **Original / Enhanced:** Bypass or re-enable processing while keeping the selected boost setting.
+- **Audio output:** Shows the detected speaker, Bluetooth, or wired/USB route. Each route saves its own boost level.
 
 ## Use
 
-1. Launch SoundEnhance and allow notifications if prompted.
-2. Select your desired boost level using the slider or presets.
-3. Turn on **Keep boost on** to activate global audio processing.
-4. To stop, switch off **Keep boost on** or tap **Turn off** in the persistent notification.
+1. Open PureWave. Enhancement starts off on a new installation.
+2. Select a boost level with the dial, slider, or presets.
+3. Turn on **Sound enhancement**. Allow notifications if you want quick controls.
+4. Turn it off in the app or use **Turn off** in the notification.
+
+Loud playback can damage hearing. Start at a low boost level.
 
 ## Build and run
 
-Open the project in Android Studio and run the `app` configuration on a device or emulator.
-=======
-Amplify Device Sound WIth Clarify Lifting
->>>>>>> 93a741b5b27ab83d04d7e0dce736c164d9d22fcb
+Open the project in Android Studio and run the `app` configuration on a device or emulator. Release builds are unsigned by default. Use Android Studio’s Generate Signed Bundle or APK wizard with your release key for distribution.

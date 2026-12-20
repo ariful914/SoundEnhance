@@ -1,3 +1,7 @@
 <resources>
-    <string name="app_name">SoundEnhance</string>
+    <string name="app_name">PureWave</string>
+    <string name="tagline">Feel Every Detail.</string>
+    <string name="engine_name">PureWave Crystal EQ</string>
+    <string name="sound_enhancement">Sound enhancement</string>
+    <string name="boost_max_db">+%1$d dB</string>
 </resources>

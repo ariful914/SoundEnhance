@@ -1,7 +1,9 @@
 package com.arif.soundenhance
 
 import android.Manifest
-import android.annotation.SuppressLint
+import android.net.Uri
+import android.provider.Settings
+import androidx.appcompat.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -17,6 +19,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
+import androidx.appcompat.widget.SwitchCompat
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,25 +41,42 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences(PREFERENCES, MODE_PRIVATE) }
     private lateinit var audioManager: AudioManager
     private lateinit var outputText: TextView
-    private lateinit var boostSwitch: TextView
+    private lateinit var boostSwitch: SwitchCompat
+    private lateinit var dial: BoostDial
+    private lateinit var icon: ImageView
+    private lateinit var maximum: TextView
+    private lateinit var originalButton: TextView
+    private lateinit var enhancedButton: TextView
+    private lateinit var badge: TextView
     private lateinit var levelText: TextView
     private lateinit var seekBar: SeekBar
     private val presetViews = mutableMapOf<Int, TextView>()
     private val handler = Handler(Looper.getMainLooper())
-    private val pushToService = Runnable { if (boostEnabled()) startBoostService() }
+    private lateinit var route: AudioRoute
+    private var displayedRoute: AudioRoute? = null
+    private var displayedDb = -1
+    private lateinit var statusText: TextView
 
-    private val accent = Color.rgb(119, 137, 255)
-    private val textPrimary = Color.rgb(244, 246, 255)
-    private val textSecondary = Color.rgb(167, 176, 205)
-    private val cardColor = Color.rgb(25, 31, 54)
-    private val bg = Color.rgb(13, 16, 31)
-    private val chip = Color.rgb(37, 43, 67)
-    private val off = Color.rgb(61, 69, 96)
+    private val accent = Color.rgb(82, 229, 255)
+    private val textPrimary = Color.rgb(245, 247, 255)
+    private val textSecondary = Color.rgb(165, 180, 205)
+    private val cardColor = Color.rgb(20, 28, 45)
+    private val bg = Color.rgb(9, 13, 24)
+    private val chip = Color.rgb(37, 49, 73)
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (!granted) {
-                Toast.makeText(this, "Notifications are off: the boost notification may be hidden.", Toast.LENGTH_LONG).show()
+            if (!granted && Build.VERSION.SDK_INT >= 33 &&
+                !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                AlertDialog.Builder(this)
+                    .setMessage("Enhancement works without notifications. Enable notifications in Settings for quick boost controls.")
+                    .setPositiveButton("Settings") { _, _ ->
+                        val settings = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+                        if (settings.resolveActivity(packageManager) != null) startActivity(settings)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
             }
         }
 
@@ -65,23 +86,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge() // androidx.activity 1.8+
+        enableEdgeToEdge(androidx.activity.SystemBarStyle.dark(Color.TRANSPARENT), androidx.activity.SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         migrateToDecibels()
-
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        route = AudioRoute.current(audioManager)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             view.setPadding(dp(20) + bars.left, dp(12) + bars.top, dp(20) + bars.right, dp(12) + bars.bottom)
             insets
         }
@@ -94,192 +110,217 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Brand row
-        val brandRow = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            orientation = LinearLayout.HORIZONTAL
+        fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        fun weight() = LinearLayout.LayoutParams(0, -2, 1f)
+        val header = row()
+        header.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_pulse)
+                setColorFilter(accent)
+            },
+            dp(32),
+            dp(32),
+        )
+        header.addView(
+            label(getString(R.string.app_name), 23, textPrimary, bold = true).apply {
+                setPadding(dp(10), 0, 0, 0)
+            },
+            weight(),
+        )
+        badge = label("", 12, accent, bold = true).apply {
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
-        val logo = ImageView(this).apply {
-            setImageResource(R.drawable.ic_launcher_foreground)
-            background = rounded(Color.rgb(31, 39, 70), 18)
-            setPadding(dp(7), dp(7), dp(7), dp(7))
+        header.addView(badge)
+        content.addView(header)
+        content.addView(space(18))
+
+        val panel = card()
+        panel.gravity = Gravity.CENTER_HORIZONTAL
+        panel.addView(label(getString(R.string.tagline), 15, textSecondary, false))
+        panel.addView(space(8))
+        val meter = FrameLayout(this)
+        dial = BoostDial(this).apply {
+            change = { if (it != seekBar.progress) setBoostDb(it) }
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        brandRow.addView(logo, LinearLayout.LayoutParams(dp(52), dp(52)))
-        val brandText = LinearLayout(this).apply {
+        meter.addView(dial, -1, -1)
+        val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(13), 0, 0, 0)
+            gravity = Gravity.CENTER
         }
-        brandText.addView(label("SOUND ENHANCE", 12, accent, true))
-        brandText.addView(label("Volume control", 15, textSecondary, false).apply { setPadding(0, dp(3), 0, 0) })
-        brandRow.addView(brandText, LinearLayout.LayoutParams(0, -2, 1f))
-        brandRow.addView(label("UP TO +$MAX_BOOST_DB dB", 11, textPrimary, true).apply {
-            background = rounded(Color.rgb(37, 45, 76), 30)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        })
-        content.addView(brandRow)
-        content.addView(space(22))
-
-        // Hero
-        val hero = card().apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val heroCopy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        heroCopy.addView(label("A little more power.", 25, textPrimary, true))
-        heroCopy.addView(label("Louder playback with a gentle clarity lift.", 14, textSecondary, false).apply {
-            setPadding(0, dp(7), 0, 0)
-        })
-        hero.addView(heroCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        hero.addView(label("♫", 38, accent, true).apply { gravity = Gravity.CENTER })
-        content.addView(hero)
-        content.addView(space(16))
-
-        // Level card
-        val levelCard = card()
-        val levelHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        levelHeader.addView(label("BOOST LEVEL", 12, textSecondary, true), LinearLayout.LayoutParams(0, -2, 1f))
-        levelText = label("", 28, textPrimary, true)
-        levelHeader.addView(levelText)
-        levelCard.addView(levelHeader)
-
+        levelText = label("", 42, textPrimary, true)
+        center.addView(levelText)
+        center.addView(label("BOOST", 11, accent, true).apply { letterSpacing = .2f })
+        meter.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        panel.addView(meter, -1, dp(246))
         seekBar = SeekBar(this).apply {
-            max = MAX_BOOST_DB
-            progress = currentBoostDb()
+            max = route.maxDb
             progressTintList = ColorStateList.valueOf(accent)
             thumbTintList = ColorStateList.valueOf(textPrimary)
-            progressBackgroundTintList = ColorStateList.valueOf(off)
+            progressBackgroundTintList = ColorStateList.valueOf(chip)
             contentDescription = "Boost level in decibels"
         }
-        levelCard.addView(seekBar, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(10) })
-
-        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        PRESETS_DB.forEachIndexed { index, value ->
-            val preset = label("+$value dB", 13, textSecondary, true).apply {
+        panel.addView(seekBar, -1, dp(48))
+        val scale = row()
+        scale.addView(label("0 dB", 12, textSecondary, false), weight())
+        maximum = label("", 12, textSecondary, false)
+        scale.addView(maximum)
+        panel.addView(scale, -1, -2)
+        panel.addView(space(14))
+        val presets = row()
+        PRESETS_DB.forEach { db ->
+            val button = label(getString(R.string.boost_max_db, db), 14, textPrimary, true).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(14), dp(9), dp(14), dp(9))
-                isClickable = true
+                minHeight = dp(48)
                 isFocusable = true
-                setOnClickListener { setBoostDb(value) }
+                setOnClickListener { setBoostDb(db) }
             }
-            presetViews[value] = preset
-            presetRow.addView(preset, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                if (index > 0) leftMargin = dp(8)
-            })
+            presetViews[db] = button
+            presets.addView(button, weight().apply { setMargins(dp(3), 0, dp(3), 0) })
         }
-        levelCard.addView(presetRow)
-        content.addView(levelCard)
-        content.addView(space(16))
-
-        // Output card
-        val outputCard = card().apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        outputCard.addView(label("♫", 22, accent, true).apply {
-            gravity = Gravity.CENTER
+        panel.addView(presets, -1, -2)
+        content.addView(panel)
+        content.addView(space(14))
+        val controls = card()
+        val output = row()
+        icon = ImageView(this).apply {
             background = rounded(chip, 14)
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
-        val outputCopy = LinearLayout(this).apply {
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setColorFilter(accent)
+        }
+        output.addView(icon, dp(44), dp(44))
+        val copy = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, 0, 0)
         }
-        outputCopy.addView(label("AUDIO OUTPUT", 11, textSecondary, true))
-        outputText = label("", 15, textPrimary, true).apply { setPadding(0, dp(4), 0, 0) }
-        outputCopy.addView(outputText)
-        outputCard.addView(outputCopy)
-        content.addView(outputCard)
-        content.addView(space(16))
-
-        // Toggle card
-        val toggleCard = card().apply { orientation = LinearLayout.HORIZONTAL }
-        val toggleCopy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        toggleCopy.addView(label("Keep boost on", 16, textPrimary, true))
-        toggleCopy.addView(label("Runs in the background", 12, textSecondary, false).apply { setPadding(0, dp(4), 0, 0) })
-        toggleCard.addView(toggleCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        boostSwitch = label("", 12, textPrimary, true).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(17), dp(10), dp(17), dp(10))
-            isClickable = true
-            isFocusable = true
+        outputText = label("", 16, textPrimary, true)
+        statusText = label("", 13, textSecondary, false)
+        copy.addView(outputText)
+        copy.addView(statusText)
+        output.addView(copy, weight())
+        controls.addView(output)
+        controls.addView(space(16))
+        controls.addView(View(this).apply { setBackgroundColor(chip) }, -1, dp(1))
+        controls.addView(space(8))
+        boostSwitch = SwitchCompat(this).apply {
+            text = getString(R.string.sound_enhancement)
+            textSize = 16f
+            setTextColor(textPrimary)
+            minHeight = dp(48)
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            thumbTintList = ColorStateList(states, intArrayOf(accent, textSecondary))
+            trackTintList = ColorStateList(states, intArrayOf(0xff27667a.toInt(), chip))
         }
-        toggleCard.addView(boostSwitch)
-        content.addView(toggleCard)
-        content.addView(space(12))
-        content.addView(label(
-            "Boost is applied per output (the speaker is capped lower to avoid distortion). " +
-                    "Availability depends on your device's audio effects. Loud playback can damage hearing.",
-            12, textSecondary, false
-        ).apply { setPadding(dp(4), 0, dp(4), 0) })
-
+        controls.addView(boostSwitch, -1, -2)
+        val compare = row()
+        fun mode(title: String, action: String) = label(title, 14, textPrimary, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            isFocusable = true
+            setOnClickListener {
+                if (!isSelected) startBoostService(action)
+            }
+            compare.addView(this, weight().apply { setMargins(dp(3), dp(6), dp(3), 0) })
+        }
+        originalButton = mode("Original", VolumeBoostService.ACTION_ORIGINAL)
+        enhancedButton = mode("Enhanced", VolumeBoostService.ACTION_ENHANCED)
+        controls.addView(compare, -1, -2)
+        content.addView(controls)
+        content.addView(space(14))
+        content.addView(label("Each output remembers its boost. Loud playback can damage hearing.",
+            12, textSecondary, false).apply { gravity = Gravity.CENTER })
+        content.addView(AppUpdater(this).button, -1, -2)
         setContentView(root)
-        updateLevelDisplay(currentBoostDb())
-        updateBoostToggle(boostEnabled())
-        updateOutputStatus()
+        updateOutputStatus(route)
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                 updateLevelDisplay(progress)
-                if (fromUser) saveAndPush(progress)
+                if (fromUser) saveBoost(progress)
             }
             override fun onStartTrackingTouch(bar: SeekBar?) = Unit
             override fun onStopTrackingTouch(bar: SeekBar?) = Unit
         })
         boostSwitch.setOnClickListener {
             val enabled = !boostEnabled()
-            prefs.edit { putBoolean(KEY_ENABLED, enabled) }
+            prefs.edit {
+                putBoolean(KEY_ENABLED, enabled)
+                if (enabled) putBoolean(VolumeBoostService.KEY_ORIGINAL, false)
+            }
             updateBoostToggle(enabled)
-            if (enabled) startBoostService() else stopService(Intent(this, VolumeBoostService::class.java))
+            updateOutputStatus()
+            if (enabled) {
+                startBoostService()
+                if (boostEnabled()) requestNotificationControls()
+            } else {
+                stopService(Intent(this, VolumeBoostService::class.java))
+            }
         }
+        VolumeBoostService.status.observe(this) { status ->
+            if (status != null && status.route == route) updateOutputStatus(route)
+            else updateOutputStatus()
+        }
+        VolumeBoostService.playbackActive.observe(this) { dial.playing = it }
         if (boostEnabled()) startBoostService()
     }
 
     override fun onStart() {
         super.onStart()
         audioManager.registerAudioDeviceCallback(deviceCallback, handler)
-        updateOutputStatus()
     }
 
     override fun onResume() {
         super.onResume()
         // The notification's "Turn off" action changes prefs while the UI is not visible.
-        updateBoostToggle(boostEnabled())
-        seekBar.progress = currentBoostDb()
+        updateOutputStatus()
     }
 
     override fun onStop() {
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
-        handler.removeCallbacks(pushToService)
         super.onStop()
     }
 
     private fun setBoostDb(db: Int) {
-        val safe = db.coerceIn(0, MAX_BOOST_DB)
+        val safe = db.coerceIn(0, route.maxDb)
         seekBar.progress = safe
-        updateLevelDisplay(safe)
-        saveAndPush(safe)
+        saveBoost(safe)
     }
 
-    /** Persist immediately, push to the service at most once per 150 ms burst. */
-    private fun saveAndPush(db: Int) {
-        prefs.edit { putInt(KEY_BOOST_DB, db) }
-        handler.removeCallbacks(pushToService)
-        handler.postDelayed(pushToService, 150)
+    private fun saveBoost(db: Int) {
+        prefs.edit { putInt(route.key, route.limit(db)) }
     }
 
-    private fun startBoostService() {
-        val intent = Intent(this, VolumeBoostService::class.java)
-            .putExtra(EXTRA_BOOST_MILLIBELS, currentBoostDb() * 100)
-        ContextCompat.startForegroundService(this, intent)
+    private fun startBoostService(action: String? = null) {
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, VolumeBoostService::class.java).setAction(action))
+        } catch (failure: RuntimeException) {
+            if (failure !is SecurityException && failure !is IllegalStateException) throw failure
+            prefs.edit { putBoolean(KEY_ENABLED, false) }
+            stopService(Intent(this, VolumeBoostService::class.java))
+            updateOutputStatus()
+            Toast.makeText(this, "Unable to start audio enhancement.", Toast.LENGTH_LONG).show()
+        }
     }
 
-    private fun boostEnabled() = prefs.getBoolean(KEY_ENABLED, true)
+    private fun requestNotificationControls() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) return
+        if (shouldShowRequestPermissionRationale(permission)) {
+            AlertDialog.Builder(this)
+                .setMessage("Allow notifications to adjust boost or turn off enhancement without opening PureWave.")
+                .setPositiveButton("Continue") { _, _ -> notificationPermission.launch(permission) }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        } else if (!prefs.getBoolean("notification_requested", false)) {
+            prefs.edit { putBoolean("notification_requested", true) }
+            notificationPermission.launch(permission)
+        }
+    }
 
-    private fun currentBoostDb() =
-        prefs.getInt(KEY_BOOST_DB, DEFAULT_BOOST_DB).coerceIn(0, MAX_BOOST_DB)
+    private fun boostEnabled() = prefs.getBoolean(KEY_ENABLED, false)
+
+    private fun currentBoostDb() = route.savedDb(prefs)
 
     /** Old builds stored 0..10 "percent" where 10 == +8 dB. Convert once. */
     private fun migrateToDecibels() {
@@ -288,7 +329,7 @@ class MainActivity : AppCompatActivity() {
         prefs.edit {
             putInt(
                 KEY_BOOST_DB,
-                (oldPercent * 8 / 10f).roundToInt().coerceAtMost(MAX_BOOST_DB)
+                ((oldPercent * 8) / 10f).roundToInt().coerceAtMost(MAX_BOOST_DB)
             ) // old scale topped out at +8 dB
                 .remove(KEY_BOOST_PERCENT_OLD)
                 .remove("boost_limit_20_migrated")
@@ -296,33 +337,84 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateBoostToggle(enabled: Boolean) {
-        boostSwitch.text = if (enabled) "ON" else "OFF"
-        boostSwitch.background = rounded(if (enabled) accent else off, 30)
-        boostSwitch.isSelected = enabled
-        boostSwitch.contentDescription = if (enabled) "Keep volume boost on" else "Keep volume boost off"
+        boostSwitch.isChecked = enabled
     }
 
-    @SuppressLint("SetTextI18n")
     private fun updateLevelDisplay(db: Int) {
-        levelText.text = "+$db dB"
+        if (displayedDb == db && displayedRoute == route) return
+        displayedDb = db
+        dial.setLevel(db, route.maxDb)
+        levelText.text = getString(R.string.boost_max_db, db)
         presetViews.forEach { (presetDb, view) ->
             val selected = presetDb == db
+            if (view.background != null && view.isSelected == selected) return@forEach
+            view.isSelected = selected
             view.background = rounded(if (selected) accent else chip, 30)
-            view.setTextColor(if (selected) textPrimary else textSecondary)
+            view.setTextColor(if (selected) bg else textPrimary)
         }
     }
 
-    private fun updateOutputStatus() {
-        outputText.text = when (AudioRoute.current(audioManager)) {
-            AudioRoute.SPEAKER -> "Phone speaker"
-            AudioRoute.BLUETOOTH -> "Bluetooth connected"
-            AudioRoute.WIRED -> "Wired headphones"
+    private fun updateOutputStatus(output: AudioRoute = AudioRoute.current(audioManager)) {
+        if (displayedRoute != output) {
+            route = output
+            displayedDb = -1
+            displayedRoute = output
+            maximum.text = getString(R.string.boost_max_db, route.maxDb)
+            icon.setImageResource(when (route) {
+                AudioRoute.UNKNOWN -> R.drawable.ic_pulse
+                AudioRoute.SPEAKER -> R.drawable.ic_speaker
+                AudioRoute.WIRED -> R.drawable.ic_wired
+                AudioRoute.BLUETOOTH -> R.drawable.ic_bluetooth
+            })
+            outputText.text = route.label
+            seekBar.max = route.maxDb
+            presetViews.forEach { (db, view) ->
+                view.visibility = if (db <= route.maxDb) View.VISIBLE else View.GONE
+            }
+        }
+        val db = currentBoostDb()
+        if (seekBar.progress != db) seekBar.progress = db
+        updateLevelDisplay(db)
+        val enabled = boostEnabled()
+        updateBoostToggle(enabled)
+        val engine = VolumeBoostService.status.value
+        val running = enabled && engine?.route == route && engine.active
+        val original = enabled && engine?.original == true
+        fun style(button: TextView, selected: Boolean) {
+            if (button.background != null && button.isEnabled == enabled && button.isSelected == selected) return
+            button.isEnabled = enabled
+            button.isSelected = selected
+            button.background = rounded(if (selected) accent else chip, 18)
+            button.setTextColor(if (selected) bg else textSecondary)
+            button.alpha = if (enabled) 1f else 0.5f
+        }
+        style(originalButton, original)
+        style(enhancedButton, running)
+        dial.active = running
+        badge.text = when {
+            !enabled -> "Off"
+            original -> "Original"
+            running -> "●  Active"
+            engine == null || engine.route != route -> "Starting"
+            else -> "Unavailable"
+        }
+        badge.setTextColor(if (running) 0xff48e5a1.toInt() else textSecondary)
+        badge.background = rounded(if (running) 0xff10332f.toInt() else chip, 24)
+        statusText.text = when {
+            !enabled -> "Effects off"
+            original -> "Bypassed • Boost setting saved"
+            engine == null -> "Waiting for audio service…"
+            engine.route != route -> "Switching output…"
+            else -> engine.message
         }
     }
 
     private fun card() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(cardColor, 22)
+        background = rounded(cardColor, 24).apply {
+            colors = intArrayOf(0xff19253c.toInt(), cardColor)
+            setStroke(dp(1), 0xff293750.toInt())
+        }
         setPadding(dp(18), dp(17), dp(18), dp(17))
     }
 
@@ -348,10 +440,9 @@ class MainActivity : AppCompatActivity() {
         const val PREFERENCES = "volume_boost_preferences"
         const val KEY_ENABLED = "boost_enabled"
         const val KEY_BOOST_DB = "boost_db"
-        const val EXTRA_BOOST_MILLIBELS = "boost_millibels"
         const val MAX_BOOST_DB = 7
         const val DEFAULT_BOOST_DB = 1
-        private val PRESETS_DB = listOf(3, 5, 7)
+        private val PRESETS_DB = listOf(1, 3, 5, 7)
         private const val KEY_BOOST_PERCENT_OLD = "boost_percent"
     }
 }
