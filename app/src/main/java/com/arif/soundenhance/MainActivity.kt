@@ -124,6 +124,8 @@ class MainActivity : AppCompatActivity() {
         header.addView(
             label(getString(R.string.app_name), 23, textPrimary, bold = true).apply {
                 setPadding(dp(10), 0, 0, 0)
+                maxLines = 1
+                setAutoSizeTextTypeUniformWithConfiguration(14, 23, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             },
             weight(),
         )
@@ -131,7 +133,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(7), dp(12), dp(7))
         }
         header.addView(badge)
-        content.addView(header)
+        header.addView(AppUpdater(this, accent, chip, bg).button,
+            LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        root.addView(header, 0)
         content.addView(space(18))
 
         val panel = card()
@@ -229,7 +233,6 @@ class MainActivity : AppCompatActivity() {
         content.addView(space(14))
         content.addView(label("Each output remembers its boost. Loud playback can damage hearing.",
             12, textSecondary, false).apply { gravity = Gravity.CENTER })
-        content.addView(AppUpdater(this).button, -1, -2)
         setContentView(root)
         updateOutputStatus(route)
 

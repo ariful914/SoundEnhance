@@ -32,6 +32,13 @@ $json = [ordered]@{
 [IO.File]::WriteAllText("$dir/version.json", $json)
 Write-Output "Prepared $dir"
 if ($Publish) {
-    & gh release create "build-$code" "$dir/PureWave.apk" "$dir/version.json" --repo $repo --title "PureWave $name" --generate-notes --latest
+    $gh = (Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+    if (!$gh) {
+        $gh = Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe'
+        if (!(Test-Path -LiteralPath $gh -PathType Leaf)) {
+            throw 'GitHub CLI not found. Install it with winget install --id GitHub.cli'
+        }
+    }
+    & $gh release create "build-$code" "$dir/PureWave.apk" "$dir/version.json" --repo $repo --title "PureWave $name" --generate-notes --latest
     if ($LASTEXITCODE -ne 0) { throw 'GitHub release failed' }
 }

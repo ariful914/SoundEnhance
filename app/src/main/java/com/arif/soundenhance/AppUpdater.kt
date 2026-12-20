@@ -21,12 +21,34 @@ import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
 
-internal class AppUpdater(private val activity: AppCompatActivity) {
+internal class AppUpdater(
+    private val activity: AppCompatActivity,
+    private val accent: Int,
+    private val chip: Int,
+    private val background: Int,
+) {
     private class MissingReleaseAsset : Exception()
+    private class SigningKeyMismatch : Exception()
 
     private data class Release(val code: Long, val name: String, val hash: String)
 
-    val button = MaterialButton(activity)
+    private val size = (24 * activity.resources.displayMetrics.density).toInt()
+    private val action = MaterialButton(activity).apply {
+        insetTop = 0
+        insetBottom = 0
+        setPadding(0, 0, 0, 0)
+        cornerRadius = size
+        iconSize = size
+        iconPadding = 0
+        iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+    }
+    private val progress = android.widget.ProgressBar(activity).apply {
+        indeterminateTintList = android.content.res.ColorStateList.valueOf(accent)
+    }
+    val button = android.widget.FrameLayout(activity).apply {
+        addView(action, -1, -1)
+        addView(progress, android.widget.FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER))
+    }
     private var release: Release? = null
     private val permission = activity.registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -39,7 +61,7 @@ internal class AppUpdater(private val activity: AppCompatActivity) {
     }
 
     init {
-        button.setOnClickListener {
+        action.setOnClickListener {
             val update = release
             when {
                 update == null -> check(true)
@@ -56,8 +78,7 @@ internal class AppUpdater(private val activity: AppCompatActivity) {
     }
 
     private fun check(manual: Boolean) = activity.lifecycleScope.launch {
-        button.isEnabled = false
-        button.text = "Checking for updates…"
+        renderButton("Checking for updates…")
         try {
             release = withContext(Dispatchers.IO) {
                 val json = fetch("latest/download/version.json") {
@@ -77,13 +98,12 @@ internal class AppUpdater(private val activity: AppCompatActivity) {
         } catch (_: Exception) {
             if (manual) notifyUser("Couldn’t check for updates. Try again later.")
         } finally {
-            resetButton()
+            renderButton()
         }
     }
 
     private fun download(update: Release) = activity.lifecycleScope.launch {
-        button.isEnabled = false
-        button.text = "Downloading update…"
+        renderButton("Downloading update…")
         try {
             val apk = withContext(Dispatchers.IO) { verifiedApk(update) }
             val uri = FileProvider.getUriForFile(activity, activity.packageName + ".updates", apk)
@@ -93,10 +113,18 @@ internal class AppUpdater(private val activity: AppCompatActivity) {
             })
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (_: SigningKeyMismatch) {
+            androidx.appcompat.app.AlertDialog.Builder(activity)
+                .setTitle("Incompatible update")
+                .setMessage("This installation and the GitHub release use different signing keys. " +
+                    "Android requires the same key to update. Uninstalling PureWave clears its settings.")
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        } catch (e: Exception) {
+            android.util.Log.e("AppUpdater", "Failed to install update", e)
             notifyUser("Couldn’t download, verify or open the update.")
         } finally {
-            resetButton()
+            renderButton()
         }
     }
 
@@ -120,7 +148,8 @@ internal class AppUpdater(private val activity: AppCompatActivity) {
             require(candidate.packageName == installed.packageName)
             require(candidate.longVersionCode == update.code && update.code > installed.longVersionCode)
             val signers = requireNotNull(installed.signingInfo).apkContentsSigners.toSet()
-            require(signers.isNotEmpty() && signers == requireNotNull(candidate.signingInfo).apkContentsSigners.toSet())
+            val updateSigners = requireNotNull(candidate.signingInfo).apkContentsSigners.toSet()
+            if (signers.isEmpty() || signers != updateSigners) throw SigningKeyMismatch()
             val apk = File(dir, "PureWave.apk")
             require(temp.renameTo(apk))
             return apk
@@ -146,9 +175,16 @@ internal class AppUpdater(private val activity: AppCompatActivity) {
         }
     }
 
-    private fun resetButton() {
-        button.text = release?.let { "Update Now · ${it.name}" } ?: "Check for updates"
-        button.isEnabled = true
+    private fun renderButton(status: String? = null) {
+        val available = release != null && status == null
+        val description = status ?: release?.let { "Update now · ${it.name}" } ?: "Check for updates"
+        action.isEnabled = status == null
+        action.contentDescription = description
+        action.tooltipText = description
+        action.setBackgroundColor(if (available) accent else chip)
+        action.iconTint = android.content.res.ColorStateList.valueOf(if (available) background else accent)
+        action.setIconResource(if (status == null) R.drawable.ic_update else 0)
+        progress.visibility = if (status == null) android.view.View.GONE else android.view.View.VISIBLE
     }
 
     private fun notifyUser(message: String) =
