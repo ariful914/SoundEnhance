@@ -34,6 +34,12 @@ class VolumeBoostService : Service() {
     private val handler = Handler(audioThread.looper)
     private var foreground = false
     private var lastSubmitted: EngineStatus? = null
+    private var latestNotification: Notification? = null
+    private val showLatest = Runnable {
+        if (foreground) latestNotification?.let {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, it)
+        }
+    }
     private var route: AudioRoute? = null
     private var appliedMb = 0
     private var targetMb = 0
@@ -102,13 +108,13 @@ class VolumeBoostService : Service() {
         override fun run() {
             if (!started) return
             val current = AudioRoute.current(audioManager)
-            if (!original) updatePlayback()
-            if (current != route) {
-                refresh(current)
-                if (!original) handler.postDelayed(this, 4000L)
+            updatePlayback()
+            val changed = current != route
+            if (changed) refresh(current)
+            if (original || changed) {
+                if (playing) handler.postDelayed(this, 4000L)
                 return
             }
-            if (original) return
             if (!playing) return
             val effect = if (fallback) enhancer else dynamics
             val healthy = runCatching {
@@ -135,10 +141,8 @@ class VolumeBoostService : Service() {
     private fun checkRoute() {
         val current = AudioRoute.current(audioManager)
         if (current != route) refresh(current)
-        if (!original) {
-            handler.removeCallbacks(monitor)
-            handler.postDelayed(monitor, 500)
-        }
+        handler.removeCallbacks(monitor)
+        handler.postDelayed(monitor, 500)
     }
 
     override fun onCreate() {
@@ -167,7 +171,12 @@ class VolumeBoostService : Service() {
             return START_NOT_STICKY
         }
 
-        manager.cancel(PAUSED_ID)
+        if (foreground && action == ACTION_REFRESH_NOTIFICATION) {
+            main.removeCallbacks(showLatest)
+            showLatest.run()
+            return START_STICKY
+        }
+        if (!foreground) manager.cancel(PAUSED_ID)
         when (action) {
             ACTION_ORIGINAL -> prefs.edit { putBoolean(KEY_ORIGINAL, true) }
             ACTION_ENHANCED, ACTION_ENABLE -> prefs.edit { putBoolean(KEY_ORIGINAL, false) }
@@ -185,7 +194,7 @@ class VolumeBoostService : Service() {
         }
         val bypass = prefs.getBoolean(KEY_ORIGINAL, false)
         handler.post {
-            if (!bypass && (!started || original)) updatePlayback()
+            if (!started || original != bypass) updatePlayback()
             original = bypass
             started = true
             val output = AudioRoute.current(audioManager)
@@ -197,7 +206,7 @@ class VolumeBoostService : Service() {
                 if (route == output && (enhancer != null || dynamics != null)) return@post
             }
             handler.removeCallbacks(monitor)
-            if (!original) handler.postDelayed(monitor, 4000)
+            handler.postDelayed(monitor, 4000)
             if (action == null && route == output && !original &&
                 (dynamics != null || enhancer != null)
             ) {
@@ -302,9 +311,15 @@ class VolumeBoostService : Service() {
         lastSubmitted = status
         val notification = buildNotification(message, output)
         main.post {
-            if (!foreground || liveStatus.value == status) return@post
+            if (!foreground) return@post
             liveStatus.value = status
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+            val first = latestNotification == null
+            latestNotification = notification
+            // Keep UI updates immediate and post the final gain after rapid adjustments.
+            if (first) showLatest.run() else {
+                main.removeCallbacks(showLatest)
+                main.postDelayed(showLatest, 300L)
+            }
         }
     }
 
@@ -412,6 +427,9 @@ class VolumeBoostService : Service() {
             .setColor(0xff52e5ff.toInt())
             .setContentTitle(title)
             .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                if (available) "${output.label}\n$status" else detail
+            ))
             .setContentIntent(openApp)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -440,9 +458,10 @@ class VolumeBoostService : Service() {
     companion object {
         // Serialize teardown and initialization even across rapid service restarts.
         private val audioThread by lazy { HandlerThread("PureWaveAudio").apply { start() } }
+        internal const val ACTION_REFRESH_NOTIFICATION = "com.arif.soundenhance.action.REFRESH_NOTIFICATION"
         internal const val KEY_ORIGINAL = "original_mode"
         private const val CHANNEL_ID = "volume_boost"
-        private const val NOTIFICATION_ID = 10
+        internal const val NOTIFICATION_ID = 10
         private val livePlayback = MutableLiveData(false)
         internal val playbackActive: LiveData<Boolean> get() = livePlayback
         private val liveStatus = MutableLiveData<EngineStatus?>()

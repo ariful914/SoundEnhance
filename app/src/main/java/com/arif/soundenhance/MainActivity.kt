@@ -2,6 +2,7 @@ package com.arif.soundenhance
 
 import android.Manifest
 import android.net.Uri
+import android.app.NotificationManager
 import android.provider.Settings
 import androidx.appcompat.app.AlertDialog
 import android.content.Intent
@@ -66,6 +67,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) restoreNotificationIfMissing()
             if (!granted && Build.VERSION.SDK_INT >= 33 &&
                 !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
             ) {
@@ -274,6 +276,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        restoreNotificationIfMissing()
         // The notification's "Turn off" action changes prefs while the UI is not visible.
         updateOutputStatus()
     }
@@ -302,6 +305,16 @@ class MainActivity : AppCompatActivity() {
             stopService(Intent(this, VolumeBoostService::class.java))
             updateOutputStatus()
             Toast.makeText(this, "Unable to start audio enhancement.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun restoreNotificationIfMissing() {
+        if (!boostEnabled() || VolumeBoostService.status.value == null) return
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.areNotificationsEnabled() &&
+            manager.activeNotifications.none { it.id == VolumeBoostService.NOTIFICATION_ID }
+        ) {
+            startBoostService(VolumeBoostService.ACTION_REFRESH_NOTIFICATION)
         }
     }
 
