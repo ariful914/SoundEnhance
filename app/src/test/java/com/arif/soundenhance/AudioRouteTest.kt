@@ -35,9 +35,9 @@ class AudioRouteTest {
     }
 
     @Test fun inputCompensationFollowsRoute() {
-        assertEquals(4f, AudioRoute.SPEAKER.profile.inputGain(500), 0f)
-        assertEquals(3f, AudioRoute.BLUETOOTH.profile.inputGain(500), 0f)
-        assertEquals(3f, AudioRoute.WIRED.profile.inputGain(500), 0f)
+        assertEquals(3f, AudioRoute.SPEAKER.profile.inputGain(500), 0f)
+        assertEquals(2f, AudioRoute.BLUETOOTH.profile.inputGain(500), 0f)
+        assertEquals(2f, AudioRoute.WIRED.profile.inputGain(500), 0f)
     }
 
     @Test fun gainRampCanReverseAndStopWithoutOvershooting() {

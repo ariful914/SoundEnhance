@@ -357,7 +357,7 @@ class VolumeBoostService : Service() {
                             1f,
                             80f,
                             20f,
-                            -1f,
+                            LIMITER_THRESHOLD_DB,
                             0f,
                         ),
                     )
@@ -370,7 +370,7 @@ class VolumeBoostService : Service() {
                 dp.enabled = false
             }
             // Only send changed bands across the audio service boundary.
-            appliedBands.update(profile, gainMb, volume, initializing) { index, gain ->
+            appliedBands.update(route, gainMb, volume, initializing) { index, gain ->
                 dp.setPreEqBandAllChannelsTo(
                     index,
                     DynamicsProcessing.EqBand(

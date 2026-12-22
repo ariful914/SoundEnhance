@@ -1,24 +1,28 @@
 package com.arif.soundenhance
 
+internal const val LIMITER_THRESHOLD_DB = -1f
+
 internal enum class CrystalProfile(val gains: List<Float>) {
     // Nominal centers in Hz: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k.
-    SPEAKER(listOf(-6f, -3f, 1f, -1.5f, -0.5f, 0f, 1f, 1f, 0.5f, 0f)),
-    HEADPHONES(listOf(0.5f, 1.5f, 2f, -1f, -0.5f, 0f, 1f, 1.5f, 0.5f, 1f));
+    // Soften vocal edge and sibilance while leaving the top octave flat.
+    SPEAKER(listOf(-6f, -3f, 1f, -1f, -0.5f, 0f, 0f, -1f, -0.75f, 0f)),
+    HEADPHONES(listOf(0.5f, 1.5f, 2f, -0.5f, -0.25f, 0f, 0f, -0.75f, -0.5f, 0f));
 
-    private val headroom = gains.max()
+    // At zero boost, align the strongest nominal band with the -1 dB limiter threshold.
+    private val headroom = gains.max() - LIMITER_THRESHOLD_DB
 
     // Ease bass demand on the phone above +2 dB. Retain the 125 Hz kick
     // while keeping deep bass from driving the full-band limiter as hard.
     fun bandGain(index: Int, boostMb: Int, mediaVolume: Float = 0.5f): Float {
         // The volume index is a proxy for playback level, not a measurement of SPL.
-        val quiet = ((0.4f - mediaVolume) / 0.4f).coerceIn(0f, 1f)
+        val quiet = quietAmount(mediaVolume)
         val loud = ((mediaVolume - 0.7f) / 0.3f).coerceIn(0f, 1f)
         val base = gains[index] + when (index) {
             1 -> if (this == SPEAKER) -loud else 0.5f * quiet
             2 -> if (this == SPEAKER) -0.5f * loud else 0f
             5 -> if (this == SPEAKER) 0.5f * quiet else 0f
             6 -> if (this == HEADPHONES) 0.5f * quiet else 0f
-            7, 8 -> -0.5f * loud
+            7, 8 -> -1f * loud
             else -> 0f
         }
         if (this != SPEAKER || boostMb <= 200) return base
@@ -39,19 +43,30 @@ internal enum class CrystalProfile(val gains: List<Float>) {
     }
 }
 
+private fun quietAmount(mediaVolume: Float) = ((0.4f - mediaVolume) / 0.4f).coerceIn(0f, 1f)
+
+// The 125 Hz kick sets the speaker's +1 dB EQ budget. Lift the bands above
+// 177 Hz together, leaving room for the existing quiet-volume vocal boost.
+internal fun AudioRoute.bandGain(index: Int, boostMb: Int, mediaVolume: Float): Float {
+    val gain = profile.bandGain(index, boostMb, mediaVolume)
+    if (this != AudioRoute.SPEAKER || index < 3) return gain
+    val lift = 1f - 0.5f * quietAmount(mediaVolume)
+    return gain + lift
+}
+
 // Owned by the audio worker. A new effect or output must receive every band.
 internal class AppliedBands {
     @PublishedApi internal val gains = FloatArray(CrystalProfile.upperHz.size) { Float.NaN }
 
     inline fun update(
-        profile: CrystalProfile,
+        route: AudioRoute,
         gainMb: Int,
         volume: Float,
         initializing: Boolean,
         send: (Int, Float) -> Unit,
     ) {
-        for (index in profile.gains.indices) {
-            val gain = profile.bandGain(index, gainMb, volume)
+        for (index in route.profile.gains.indices) {
+            val gain = route.bandGain(index, gainMb, volume)
             if (!initializing && gain == gains[index]) continue
             send(index, gain)
             gains[index] = gain

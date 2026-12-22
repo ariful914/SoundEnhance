@@ -18,11 +18,65 @@ class CrystalProfileTest {
             assertTrue(profile.gains.distinct().size > 1)
             for (boost in 0..7) {
                 val peak = profile.gains.max() + profile.inputGain(boost * 100)
-                assertEquals(boost.toFloat(), peak, 0.001f)
+                assertEquals(boost - 1f, peak, 0.001f)
             }
         }
-        assertEquals(-1f, CrystalProfile.SPEAKER.inputGain(0), 0f)
-        assertEquals(-2f, CrystalProfile.HEADPHONES.inputGain(0), 0f)
+        assertEquals(-2f, CrystalProfile.SPEAKER.inputGain(0), 0f)
+        assertEquals(-3f, CrystalProfile.HEADPHONES.inputGain(0), 0f)
+    }
+
+    @Test fun trebleStaysSmoothAndWithinGainBudgetAcrossRoutes() {
+        for (route in AudioRoute.entries) {
+            val profile = route.profile
+            for (mb in 0..route.maxDb * 100 step 50) {
+                var previousEdge = 0f
+                var previousSibilance = 0f
+                for (step in 0..100) {
+                    val volume = step / 100f
+                    val edge = profile.bandGain(7, mb, volume)
+                    val sibilance = profile.bandGain(8, mb, volume)
+                    assertTrue(edge in -2f..previousEdge)
+                    assertTrue(sibilance in -2f..previousSibilance)
+                    assertEquals(0f, profile.bandGain(9, mb, volume), 0f)
+                    previousEdge = edge
+                    previousSibilance = sibilance
+                    for (index in profile.gains.indices) {
+                        val total = route.bandGain(index, mb, volume) + profile.inputGain(mb)
+                        assertTrue(total <= mb / 100f - 1f + 0.001f)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun defaultSpeakerBoostRestoresMidrangeWithoutAddingBass() {
+        val speaker = AudioRoute.SPEAKER
+        val input = speaker.profile.inputGain(100)
+        for (volume in listOf(0f, 0.2f, 0.4f, 0.5f, 1f)) {
+            assertEquals(0f, input + speaker.bandGain(5, 100, volume), 0.001f)
+            for (index in 0..2) {
+                assertEquals(speaker.profile.bandGain(index, 100, volume),
+                    speaker.bandGain(index, 100, volume), 0f)
+            }
+            val lift = speaker.bandGain(6, 100, volume)
+            assertTrue(lift in 0.5f..1f)
+            for (index in 3..9) {
+                assertEquals(speaker.profile.bandGain(index, 100, volume) + lift,
+                    speaker.bandGain(index, 100, volume), 0.001f)
+            }
+        }
+        assertEquals(0f, input + speaker.bandGain(6, 100, 0.5f), 0.001f)
+    }
+
+    @Test fun otherOutputsKeepTheirOriginalEqIncludingUnknown() {
+        for (route in AudioRoute.entries.filter { it != AudioRoute.SPEAKER }) {
+            for (volume in listOf(0.1f, 0.5f, 1f)) {
+                for (index in route.profile.gains.indices) {
+                    assertEquals(route.profile.bandGain(index, 500, volume),
+                        route.bandGain(index, 500, volume), 0f)
+                }
+            }
+        }
     }
 
     @Test fun speakerBassTrimIsGradualAndLeavesKickAndVocalsAlone() {
