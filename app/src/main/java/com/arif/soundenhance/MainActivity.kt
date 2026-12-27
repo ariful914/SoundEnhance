@@ -8,6 +8,7 @@ import androidx.appcompat.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -39,6 +40,11 @@ import androidx.core.content.edit
 
 
 class MainActivity : AppCompatActivity() {
+    private val isTv by lazy {
+        (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
+            Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
     private val prefs by lazy { getSharedPreferences(PREFERENCES, MODE_PRIVATE) }
     private lateinit var audioManager: AudioManager
     private lateinit var outputText: TextView
@@ -67,7 +73,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) restoreNotificationIfMissing()
+            if (granted) restoreEnhancement()
             if (!granted && Build.VERSION.SDK_INT >= 33 &&
                 !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
             ) {
@@ -92,6 +98,13 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         migrateToDecibels()
+        val firstEnable = !prefs.contains(KEY_ENABLED)
+        if (firstEnable) {
+            prefs.edit {
+                putBoolean(KEY_ENABLED, true)
+                putBoolean(VolumeBoostService.KEY_ORIGINAL, false)
+            }
+        }
         route = AudioRoute.current(audioManager)
 
         val root = LinearLayout(this).apply {
@@ -100,14 +113,16 @@ class MainActivity : AppCompatActivity() {
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            view.setPadding(dp(20) + bars.left, dp(12) + bars.top, dp(20) + bars.right, dp(12) + bars.bottom)
+            val horizontal = dp(if (isTv) 48 else 20)
+            val vertical = dp(if (isTv) 27 else 12)
+            view.setPadding(horizontal + bars.left, vertical + bars.top, horizontal + bars.right, vertical + bars.bottom)
             insets
         }
 
         val scroll = ScrollView(this).apply { clipToPadding = false }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(16))
+            if (!isTv) setPadding(0, 0, 0, dp(16))
         }
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -138,12 +153,18 @@ class MainActivity : AppCompatActivity() {
         header.addView(AppUpdater(this, accent, chip, bg).button,
             LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         root.addView(header, 0)
-        content.addView(space(18))
+        content.addView(space(if (isTv) 10 else 18))
+        val cards = LinearLayout(this).apply {
+            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        }
+        content.addView(cards, -1, -2)
 
         val panel = card()
         panel.gravity = Gravity.CENTER_HORIZONTAL
-        panel.addView(label(getString(R.string.tagline), 15, textSecondary, false))
-        panel.addView(space(8))
+        if (!isTv) {
+            panel.addView(label(getString(R.string.tagline), 15, textSecondary, false))
+            panel.addView(space(8))
+        }
         val meter = FrameLayout(this)
         dial = BoostDial(this).apply {
             change = { if (it != seekBar.progress) setBoostDb(it) }
@@ -154,11 +175,11 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
         }
-        levelText = label("", 42, textPrimary, true)
+        levelText = label("", if (isTv) 32 else 42, textPrimary, true)
         center.addView(levelText)
         center.addView(label("BOOST", 11, accent, true).apply { letterSpacing = .2f })
         meter.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-        panel.addView(meter, -1, dp(246))
+        panel.addView(meter, -1, dp(if (isTv) 174 else 246))
         seekBar = SeekBar(this).apply {
             max = route.maxDb
             progressTintList = ColorStateList.valueOf(accent)
@@ -185,8 +206,12 @@ class MainActivity : AppCompatActivity() {
             presets.addView(button, weight().apply { setMargins(dp(3), 0, dp(3), 0) })
         }
         panel.addView(presets, -1, -2)
-        content.addView(panel)
-        content.addView(space(14))
+        if (isTv) {
+            cards.addView(panel, weight().apply { marginEnd = dp(20) })
+        } else {
+            cards.addView(panel)
+            cards.addView(space(14))
+        }
         val controls = card()
         val output = row()
         icon = ImageView(this).apply {
@@ -210,7 +235,7 @@ class MainActivity : AppCompatActivity() {
         controls.addView(space(8))
         boostSwitch = SwitchCompat(this).apply {
             text = getString(R.string.sound_enhancement)
-            textSize = 16f
+            textSize = if (isTv) 19f else 16f
             setTextColor(textPrimary)
             minHeight = dp(48)
             val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
@@ -231,12 +256,33 @@ class MainActivity : AppCompatActivity() {
         originalButton = mode("Original", VolumeBoostService.ACTION_ORIGINAL)
         enhancedButton = mode("Enhanced", VolumeBoostService.ACTION_ENHANCED)
         controls.addView(compare, -1, -2)
-        content.addView(controls)
+        if (isTv) {
+            controls.addView(space(24))
+            controls.addView(label(getString(R.string.tv_remote_hint), 16, textSecondary, false))
+            cards.addView(controls, weight().apply { height = LinearLayout.LayoutParams.MATCH_PARENT })
+            addRemoteFocus(root)
+            seekBar.id = View.generateViewId()
+            boostSwitch.id = View.generateViewId()
+            boostSwitch.nextFocusLeftId = seekBar.id
+            presetViews.values.forEach {
+                it.id = View.generateViewId()
+                it.nextFocusUpId = seekBar.id
+            }
+            seekBar.nextFocusDownId = presetViews.values.first().id
+        } else {
+            controls.addView(label("Background battery settings", 14, accent, true).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                setOnClickListener { showBatteryHelp() }
+            }, -1, -2)
+            cards.addView(controls)
+        }
         content.addView(space(14))
         content.addView(label("Each output remembers its boost. Loud playback can damage hearing.",
             12, textSecondary, false).apply { gravity = Gravity.CENTER })
         setContentView(root)
         updateOutputStatus(route)
+        if (isTv) seekBar.requestFocus()
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -266,7 +312,7 @@ class MainActivity : AppCompatActivity() {
             else updateOutputStatus()
         }
         VolumeBoostService.playbackActive.observe(this) { dial.playing = it }
-        if (boostEnabled()) startBoostService()
+        if (firstEnable) requestNotificationControls()
     }
 
     override fun onStart() {
@@ -276,7 +322,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        restoreNotificationIfMissing()
+        restoreEnhancement()
         // The notification's "Turn off" action changes prefs while the UI is not visible.
         updateOutputStatus()
     }
@@ -301,15 +347,44 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(this, Intent(this, VolumeBoostService::class.java).setAction(action))
         } catch (failure: RuntimeException) {
             if (failure !is SecurityException && failure !is IllegalStateException) throw failure
-            prefs.edit { putBoolean(KEY_ENABLED, false) }
-            stopService(Intent(this, VolumeBoostService::class.java))
+            // Keep the user selection so the next resume can retry.
             updateOutputStatus()
             Toast.makeText(this, "Unable to start audio enhancement.", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun restoreNotificationIfMissing() {
-        if (!boostEnabled() || VolumeBoostService.status.value == null) return
+    private fun showBatteryHelp() {
+        AlertDialog.Builder(this)
+            .setTitle("Keep enhancement running")
+            .setMessage("If audio effects stop overnight, allow background usage and choose Unrestricted if available. Check your phone's sleep mode exceptions too. This may increase battery use.")
+            .setPositiveButton("Open settings") { _, _ ->
+                val uri = Uri.fromParts("package", packageName, null)
+                val actions = listOf(
+                    "android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL",
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                )
+                for (action in actions) {
+                    try {
+                        startActivity(Intent(action, uri))
+                        return@setPositiveButton
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        continue
+                    } catch (_: SecurityException) {
+                        continue
+                    }
+                }
+                Toast.makeText(this, "Open Settings > Apps > PureWave > Battery", Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun restoreEnhancement() {
+        if (!boostEnabled()) return
+        if (VolumeBoostService.status.value == null) {
+            startBoostService()
+            return
+        }
         val manager = getSystemService(NotificationManager::class.java)
         if (manager.areNotificationsEnabled() &&
             manager.activeNotifications.none { it.id == VolumeBoostService.NOTIFICATION_ID }
@@ -379,13 +454,14 @@ class MainActivity : AppCompatActivity() {
             icon.setImageResource(when (route) {
                 AudioRoute.UNKNOWN -> R.drawable.ic_pulse
                 AudioRoute.SPEAKER -> R.drawable.ic_speaker
-                AudioRoute.WIRED -> R.drawable.ic_wired
+                AudioRoute.WIRED, AudioRoute.HDMI -> R.drawable.ic_wired
                 AudioRoute.BLUETOOTH -> R.drawable.ic_bluetooth
             })
             outputText.text = route.label
             seekBar.max = route.maxDb
             presetViews.forEach { (db, view) ->
                 view.visibility = if (db <= route.maxDb) View.VISIBLE else View.GONE
+                if (isTv) view.nextFocusRightId = if (db == route.maxDb) boostSwitch.id else View.NO_ID
             }
         }
         val db = currentBoostDb()
@@ -425,6 +501,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun addRemoteFocus(view: View) {
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) addRemoteFocus(view.getChildAt(i))
+        }
+        if (!view.isClickable && view !is SeekBar) return
+        view.isFocusable = true
+        view.defaultFocusHighlightEnabled = false
+        view.foreground = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), rounded(Color.TRANSPARENT, 16).apply {
+                setStroke(dp(3), Color.WHITE)
+            })
+        }
+    }
+
     private fun card() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = rounded(cardColor, 24).apply {
@@ -436,7 +526,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun label(value: String, size: Int, color: Int, bold: Boolean) = TextView(this).apply {
         text = value
-        textSize = size.toFloat()
+        textSize = if (isTv && size in 12..16) (size + 3).toFloat() else size.toFloat()
         setTextColor(color)
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }

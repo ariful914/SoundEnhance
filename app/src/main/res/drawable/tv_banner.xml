@@ -1,0 +1,18 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="160dp" android:height="90dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#0C1426" android:pathData="M0,0H320V180H0Z" />
+    <path android:strokeColor="#52E5FF" android:strokeWidth="8" android:strokeLineCap="round"
+        android:pathData="M132,59v8 M146,48v30 M160,36v54 M174,50v26 M188,59v8" />
+    <!-- PureWave wordmark -->
+    <path android:strokeColor="#F5F7FF" android:strokeWidth="5"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M50,140V108H61C76,108 76,126 61,126H50
+            M79,118V132Q79,140 87,140Q96,140 96,131M96,118V140
+            M106,118V140M106,129Q106,118 117,118
+            M141,138C120,149 116,118 133,118Q143,118 143,129H123
+            M150,108L158,140L168,115L178,140L186,108
+            M211,118V140M211,129C211,114 191,114 191,129C191,144 211,144 211,129
+            M219,118L229,140L239,118
+            M264,138C243,149 239,118 256,118Q266,118 266,129H246" />
+</vector>

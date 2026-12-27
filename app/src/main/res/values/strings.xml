@@ -4,4 +4,5 @@
     <string name="engine_name">PureWave Crystal EQ</string>
     <string name="sound_enhancement">Sound enhancement</string>
     <string name="boost_max_db">+%1$d dB</string>
+    <string name="tv_remote_hint">On the slider, press left or right to adjust boost. Press down for presets, then right to reach sound controls.</string>
 </resources>

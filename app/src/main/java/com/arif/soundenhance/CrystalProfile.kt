@@ -4,14 +4,16 @@ internal const val LIMITER_THRESHOLD_DB = -1f
 
 internal enum class CrystalProfile(val gains: List<Float>) {
     // Nominal centers in Hz: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k.
-    // Soften vocal edge and sibilance while leaving the top octave flat.
-    SPEAKER(listOf(-6f, -3f, 1f, -1f, -0.5f, 0f, 0f, -1f, -0.75f, 0f)),
-    HEADPHONES(listOf(0.5f, 1.5f, 2f, -0.5f, -0.25f, 0f, 0f, -0.75f, -0.5f, 0f));
+    // Separate the 125 Hz kick from low-mid buildup. Keep vocal presence
+    // below the peak budget and taper the upper bands to soften sibilance.
+    SPEAKER(listOf(-6f, -3f, 1f, -2.5f, -1.25f, 0f, 0f, -0.5f, -1f, 0f)),
+    HDMI(listOf(-2f, 0.5f, 2f, -1.5f, -0.75f, 0.75f, 1.5f, 0f, -0.75f, 0f)),
+    HEADPHONES(listOf(0f, 1.25f, 2f, -1.5f, -0.75f, 0.5f, 1.5f, -0.25f, -0.75f, 0f));
 
     // At zero boost, align the strongest nominal band with the -1 dB limiter threshold.
     private val headroom = gains.max() - LIMITER_THRESHOLD_DB
 
-    // Ease bass demand on the phone above +2 dB. Retain the 125 Hz kick
+    // Ease bass demand on small speakers above +2 dB. Retain the 125 Hz kick
     // while keeping deep bass from driving the full-band limiter as hard.
     fun bandGain(index: Int, boostMb: Int, mediaVolume: Float = 0.5f): Float {
         // The volume index is a proxy for playback level, not a measurement of SPL.
@@ -21,7 +23,7 @@ internal enum class CrystalProfile(val gains: List<Float>) {
             1 -> if (this == SPEAKER) -loud else 0.5f * quiet
             2 -> if (this == SPEAKER) -0.5f * loud else 0f
             5 -> if (this == SPEAKER) 0.5f * quiet else 0f
-            6 -> if (this == HEADPHONES) 0.5f * quiet else 0f
+            6 -> if (this == SPEAKER) 0f else 0.5f * quiet
             7, 8 -> -1f * loud
             else -> 0f
         }

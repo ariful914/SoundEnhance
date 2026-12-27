@@ -7,14 +7,19 @@ import android.media.AudioManager
 import android.os.Build
 
 enum class AudioRoute(val label: String, val maxDb: Int) {
-    SPEAKER("Phone speaker", 5),
+    SPEAKER("Built-in speaker", 5),
+    HDMI("HDMI audio", 5),
     BLUETOOTH("Bluetooth audio", 7),
     WIRED("Wired / USB audio", 7),
     UNKNOWN("Unconfirmed output", 5);
 
     val key get() = "boost_db_$name"
 
-    internal val profile get() = if (this == SPEAKER || this == UNKNOWN) CrystalProfile.SPEAKER else CrystalProfile.HEADPHONES
+    internal val profile get() = when (this) {
+        SPEAKER, UNKNOWN -> CrystalProfile.SPEAKER
+        HDMI -> CrystalProfile.HDMI
+        BLUETOOTH, WIRED -> CrystalProfile.HEADPHONES
+    }
 
     internal fun limit(db: Int) = db.coerceIn(0, maxDb)
 
@@ -38,6 +43,13 @@ enum class AudioRoute(val label: String, val maxDb: Int) {
                 add(AudioDeviceInfo.TYPE_BLE_SPEAKER)
             }
         }
+        // Device types are integer constants. Older versions simply never report eARC.
+        @android.annotation.SuppressLint("InlinedApi")
+        private val hdmi = setOf(
+            AudioDeviceInfo.TYPE_HDMI,
+            AudioDeviceInfo.TYPE_HDMI_ARC,
+            AudioDeviceInfo.TYPE_HDMI_EARC,
+        )
         private val wired = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
@@ -55,6 +67,7 @@ enum class AudioRoute(val label: String, val maxDb: Int) {
             val connected = runCatching {
                 am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
             }.getOrDefault(emptyList())
+            if (connected.isNotEmpty() && connected.all { it in hdmi }) return HDMI
             return if (connected.isNotEmpty() && connected.all {
                     it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
                         it == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
@@ -65,6 +78,7 @@ enum class AudioRoute(val label: String, val maxDb: Int) {
             return when {
                 types.isEmpty() -> UNKNOWN
                 AudioDeviceInfo.TYPE_BUILTIN_SPEAKER in types -> SPEAKER
+                types.all { it in hdmi } -> HDMI
                 types.all { it in wired } -> WIRED
                 types.all { it in bt } -> BLUETOOTH
                 else -> UNKNOWN

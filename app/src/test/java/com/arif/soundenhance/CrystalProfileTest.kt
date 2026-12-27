@@ -25,6 +25,20 @@ class CrystalProfileTest {
         assertEquals(-3f, CrystalProfile.HEADPHONES.inputGain(0), 0f)
     }
 
+    @Test fun kickAndVoiceStandOutWithoutAccentingSibilance() {
+        for (route in AudioRoute.entries) {
+            for (mb in 0..route.maxDb * 100 step 50) {
+                for (step in 0..100) {
+                    fun band(i: Int) = route.bandGain(i, mb, step / 100f)
+                    assertTrue(band(2) > band(1))
+                    assertTrue(band(2) - band(3) >= 2f)
+                    assertTrue(band(6) - band(4) >= 1f)
+                    assertTrue(band(6) > band(8))
+                }
+            }
+        }
+    }
+
     @Test fun trebleStaysSmoothAndWithinGainBudgetAcrossRoutes() {
         for (route in AudioRoute.entries) {
             val profile = route.profile

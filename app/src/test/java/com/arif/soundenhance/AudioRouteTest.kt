@@ -6,7 +6,7 @@ import android.media.AudioDeviceInfo
 
 class AudioRouteTest {
     @Test fun separateSettingsRespectOutputLimits() {
-        assertEquals(4, AudioRoute.entries.map { it.key }.distinct().size)
+        assertEquals(AudioRoute.entries.size, AudioRoute.entries.map { it.key }.distinct().size)
         assertEquals(5, AudioRoute.SPEAKER.limit(7))
         assertEquals(7, AudioRoute.WIRED.limit(10))
         assertEquals(7, AudioRoute.BLUETOOTH.limit(7))
@@ -14,6 +14,17 @@ class AudioRouteTest {
             assertEquals(0, it.limit(-1))
             assertEquals(3, it.limit(3))
         }
+    }
+
+    @Test fun hdmiRecognizesTelevisionOutputsWithoutGuessingMixedRoutes() {
+        val types = listOf(AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC,
+            AudioDeviceInfo.TYPE_HDMI_EARC)
+        for (type in types) {
+            assertEquals(AudioRoute.HDMI, AudioRoute.classify(listOf(type)))
+        }
+        assertEquals(AudioRoute.UNKNOWN, AudioRoute.classify(types + AudioDeviceInfo.TYPE_USB_DEVICE))
+        assertEquals(5, AudioRoute.HDMI.limit(7))
+        assertEquals(CrystalProfile.HDMI, AudioRoute.HDMI.profile)
     }
 
     @Test fun ambiguousOutputsUseConservativeLimits() {

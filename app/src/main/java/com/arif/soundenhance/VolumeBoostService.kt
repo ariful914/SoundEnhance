@@ -73,7 +73,7 @@ class VolumeBoostService : Service() {
     }
     private val volumeObserver = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) {
-            if (!started || original || fallback) return
+            if (!started || !playing || original || fallback) return
             handler.removeCallbacks(volumeChange)
             handler.postDelayed(volumeChange, 120)
         }
@@ -107,15 +107,15 @@ class VolumeBoostService : Service() {
     private val monitor = object : Runnable {
         override fun run() {
             if (!started) return
-            val current = AudioRoute.current(audioManager)
             updatePlayback()
+            if (!playing) return
+            val current = AudioRoute.current(audioManager)
             val changed = current != route
             if (changed) refresh(current)
             if (original || changed) {
-                if (playing) handler.postDelayed(this, 4000L)
+                handler.postDelayed(this, 4000L)
                 return
             }
-            if (!playing) return
             val effect = if (fallback) enhancer else dynamics
             val healthy = runCatching {
                 effect?.let { it.hasControl() && it.enabled } == true
@@ -187,7 +187,7 @@ class VolumeBoostService : Service() {
                 foreground = true
             } catch (failure: RuntimeException) {
                 if (failure !is SecurityException && failure !is IllegalStateException) throw failure
-                prefs.edit { putBoolean(MainActivity.KEY_ENABLED, false) }
+                Log.w("VolumeBoostService", "Foreground start denied", failure)
                 stopSelfResult(startId)
                 return START_NOT_STICKY
             }
