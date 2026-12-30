@@ -12,6 +12,8 @@ import androidx.lifecycle.MutableLiveData
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioMixerAttributes
+import android.os.Build
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
 import android.database.ContentObserver
@@ -40,7 +42,10 @@ class VolumeBoostService : Service() {
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, it)
         }
     }
-    private var route: AudioRoute? = null
+    private var mediaOutput: MediaOutput? = null
+    private val route get() = mediaOutput?.route
+    private var usbBypass = false
+    private var usbNote: String? = null
     private var appliedMb = 0
     private var targetMb = 0
     private var fallback = false
@@ -108,10 +113,10 @@ class VolumeBoostService : Service() {
         override fun run() {
             if (!started) return
             updatePlayback()
-            if (!playing) return
-            val current = AudioRoute.current(audioManager)
-            val changed = current != route
+            val current = AudioRoute.detect(audioManager)
+            val changed = current != mediaOutput
             if (changed) refresh(current)
+            if (!playing) return
             if (original || changed) {
                 handler.postDelayed(this, 4000L)
                 return
@@ -139,8 +144,8 @@ class VolumeBoostService : Service() {
     }
 
     private fun checkRoute() {
-        val current = AudioRoute.current(audioManager)
-        if (current != route) refresh(current)
+        val current = AudioRoute.detect(audioManager)
+        if (current != mediaOutput) refresh(current)
         handler.removeCallbacks(monitor)
         handler.postDelayed(monitor, 500)
     }
@@ -192,27 +197,27 @@ class VolumeBoostService : Service() {
                 return START_NOT_STICKY
             }
         }
-        val bypass = prefs.getBoolean(KEY_ORIGINAL, false)
         handler.post {
+            val currentOutput = AudioRoute.detect(audioManager)
+            val output = currentOutput.route
+            val bypass = shouldBypass(currentOutput)
             if (!started || original != bypass) updatePlayback()
-            original = bypass
             started = true
-            val output = AudioRoute.current(audioManager)
-            if (action == ACTION_DOWN || action == ACTION_UP) {
+            if (!bypass && (action == ACTION_DOWN || action == ACTION_UP)) {
                 val delta = if (action == ACTION_UP) 1 else -1
                 val saved = output.savedDb(prefs)
                 val current = if (fallback && route == output) fallbackGainMb(saved * 100) / 100 else saved
                 prefs.edit { putInt(output.key, output.limit(current + delta)) }
-                if (route == output && (enhancer != null || dynamics != null)) return@post
+                if (mediaOutput == currentOutput && (enhancer != null || dynamics != null)) return@post
             }
             handler.removeCallbacks(monitor)
             handler.postDelayed(monitor, 4000)
-            if (action == null && route == output && !original &&
+            if (action == null && mediaOutput == currentOutput && !original && !bypass &&
                 (dynamics != null || enhancer != null)
             ) {
                 applySavedGain.run()
             } else {
-                refresh(output)
+                refresh(currentOutput)
             }
         }
         return START_STICKY
@@ -249,19 +254,47 @@ class VolumeBoostService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun refresh(output: AudioRoute = AudioRoute.current(audioManager)) {
+    private fun autoBypass(output: MediaOutput) =
+        output.usbId != null && prefs.getBoolean(KEY_USB_BYPASS, false)
+
+    private fun shouldBypass(output: MediaOutput) =
+        autoBypass(output) || prefs.getBoolean(KEY_ORIGINAL, false)
+
+    private fun usbCapability(output: MediaOutput): String {
+        if (output.connectionOnly) return "USB connected. PureWave effects are off for all outputs because the active route is unknown."
+        if (Build.VERSION.SDK_INT < 34) return "Bit-perfect USB requires support in your music app and device."
+        val supported = runCatching {
+            val device = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .firstOrNull { it.id == output.usbId } ?: return@runCatching null
+            audioManager.getSupportedMixerAttributes(device).any {
+                it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+            }
+        }.getOrNull()
+        return when (supported) {
+            true -> "Bit-perfect USB supported. Enable it in your music app."
+            false -> "Android reports no bit-perfect mode for this USB output."
+            null -> "Bit-perfect USB support could not be determined."
+        }
+    }
+
+    private fun refresh(current: MediaOutput) {
         handler.removeCallbacks(ramp)
+        val output = current.route
+        val changed = route != output
+        mediaOutput = current
+        usbBypass = autoBypass(current)
+        original = usbBypass || prefs.getBoolean(KEY_ORIGINAL, false)
+        usbNote = null
         if (original) {
             ramping = false
             releaseEffects()
-            route = output
             appliedMb = 0
-            publish(output, "Original • PureWave bypassed")
+            if (usbBypass) usbNote = usbCapability(current)
+            publish(output, if (usbBypass) "USB bypass • EQ and boost off" else "Original • PureWave bypassed")
             return
         }
         volume = mediaVolume()
-        if (route != output) {
-            route = output
+        if (changed) {
             appliedMb = 0
             fallback = false
         }
@@ -306,7 +339,7 @@ class VolumeBoostService : Service() {
     }
 
     private fun publish(output: AudioRoute, message: String) {
-        val status = EngineStatus(output, message, dynamics != null || enhancer != null, original)
+        val status = EngineStatus(output, message, dynamics != null || enhancer != null, original, usbBypass, usbNote)
         if (lastSubmitted == status) return
         lastSubmitted = status
         val notification = buildNotification(message, output)
@@ -439,7 +472,7 @@ class VolumeBoostService : Service() {
                 if (paused) {
                     addAction(0, "Turn on", command(ACTION_ENABLE))
                 } else {
-                    if (output != null && original) addAction(0, "Enhanced", command(ACTION_ENHANCED))
+                    if (output != null && original && !usbBypass) addAction(0, "Enhanced", command(ACTION_ENHANCED))
                     if (available && appliedMb > 0) addAction(0, "−1 dB", command(ACTION_DOWN))
                     addAction(0, "Turn off", command(ACTION_STOP))
                     if (available && appliedMb < (if (fallback) fallbackGainMb(output.maxDb * 100) else output.maxDb * 100)) {
@@ -460,6 +493,7 @@ class VolumeBoostService : Service() {
         private val audioThread by lazy { HandlerThread("PureWaveAudio").apply { start() } }
         internal const val ACTION_REFRESH_NOTIFICATION = "com.arif.soundenhance.action.REFRESH_NOTIFICATION"
         internal const val KEY_ORIGINAL = "original_mode"
+        internal const val KEY_USB_BYPASS = "usb_auto_bypass"
         private const val CHANNEL_ID = "volume_boost"
         internal const val NOTIFICATION_ID = 10
         private val livePlayback = MutableLiveData(false)

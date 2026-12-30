@@ -14,8 +14,8 @@ android {
         applicationId = "com.arif.soundenhance"
         minSdk = 28
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.8"
+        versionCode = 11
+        versionName = "1.11"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

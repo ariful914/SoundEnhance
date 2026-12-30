@@ -50,28 +50,42 @@ enum class AudioRoute(val label: String, val maxDb: Int) {
             AudioDeviceInfo.TYPE_HDMI_ARC,
             AudioDeviceInfo.TYPE_HDMI_EARC,
         )
-        private val wired = setOf(
+        private val usb = setOf(
+            AudioDeviceInfo.TYPE_USB_ACCESSORY,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+        )
+        private val wired = usb + setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_USB_ACCESSORY,
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET
         )
 
-        fun current(am: AudioManager): AudioRoute {
-            val routed = if (Build.VERSION.SDK_INT >= 33) {
-                runCatching { am.getAudioDevicesForAttributes(media).map { it.type } }
-                    .getOrNull()?.takeIf { it.isNotEmpty() }
-            } else null
-            if (routed != null) return classify(routed)
-            // Connected devices alone cannot confirm the active media route.
+        fun current(am: AudioManager): AudioRoute = detect(am).route
+
+        internal fun detect(am: AudioManager): MediaOutput {
+            if (Build.VERSION.SDK_INT >= 33) {
+                val routed = runCatching { am.getAudioDevicesForAttributes(media) }.getOrNull()
+                if (!routed.isNullOrEmpty()) {
+                    return MediaOutput(
+                        classify(routed.map { it.type }),
+                        routed.firstOrNull { it.type in usb }?.id,
+                    )
+                }
+            }
+            // A connection alone can trigger opt-in bypass, but must never raise the boost limit.
             val connected = runCatching {
-                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
             }.getOrDefault(emptyList())
-            if (connected.isNotEmpty() && connected.all { it in hdmi }) return HDMI
-            return if (connected.isNotEmpty() && connected.all {
-                    it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-                        it == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }) SPEAKER else UNKNOWN
+            val route = when {
+                connected.isEmpty() -> UNKNOWN
+                connected.all { it.type in hdmi } -> HDMI
+                connected.all {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                } -> SPEAKER
+                else -> UNKNOWN
+            }
+            return MediaOutput(route, connected.firstOrNull { it.type in usb }?.id, connectionOnly = true)
         }
 
         internal fun classify(types: List<Int>): AudioRoute {
@@ -91,7 +105,20 @@ enum class AudioRoute(val label: String, val maxDb: Int) {
 internal fun nextGainMb(current: Int, target: Int) =
     current + (target - current).coerceIn(-50, 50)
 
-internal data class EngineStatus(val route: AudioRoute, val message: String, val active: Boolean, val original: Boolean)
+internal data class MediaOutput(
+    val route: AudioRoute,
+    val usbId: Int?,
+    val connectionOnly: Boolean = false,
+)
+
+internal data class EngineStatus(
+    val route: AudioRoute,
+    val message: String,
+    val active: Boolean,
+    val original: Boolean,
+    val usbBypass: Boolean,
+    val usbNote: String?,
+)
 
 // LoudnessEnhancer has no configurable Crystal EQ limiter.
 internal fun fallbackGainMb(requestedMb: Int) = requestedMb.coerceIn(0, 300)

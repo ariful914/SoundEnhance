@@ -49,6 +49,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var audioManager: AudioManager
     private lateinit var outputText: TextView
     private lateinit var boostSwitch: SwitchCompat
+    private lateinit var usbSwitch: SwitchCompat
+    private lateinit var usbHint: TextView
+    private lateinit var levelCaption: TextView
     private lateinit var dial: BoostDial
     private lateinit var icon: ImageView
     private lateinit var maximum: TextView
@@ -177,7 +180,8 @@ class MainActivity : AppCompatActivity() {
         }
         levelText = label("", if (isTv) 32 else 42, textPrimary, true)
         center.addView(levelText)
-        center.addView(label("BOOST", 11, accent, true).apply { letterSpacing = .2f })
+        levelCaption = label("BOOST", 11, accent, true).apply { letterSpacing = .2f }
+        center.addView(levelCaption)
         meter.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         panel.addView(meter, -1, dp(if (isTv) 174 else 246))
         seekBar = SeekBar(this).apply {
@@ -233,8 +237,8 @@ class MainActivity : AppCompatActivity() {
         controls.addView(space(16))
         controls.addView(View(this).apply { setBackgroundColor(chip) }, -1, dp(1))
         controls.addView(space(8))
-        boostSwitch = SwitchCompat(this).apply {
-            text = getString(R.string.sound_enhancement)
+        fun audioSwitch(title: String) = SwitchCompat(this).apply {
+            text = title
             textSize = if (isTv) 19f else 16f
             setTextColor(textPrimary)
             minHeight = dp(48)
@@ -242,6 +246,7 @@ class MainActivity : AppCompatActivity() {
             thumbTintList = ColorStateList(states, intArrayOf(accent, textSecondary))
             trackTintList = ColorStateList(states, intArrayOf(0xff27667a.toInt(), chip))
         }
+        boostSwitch = audioSwitch(getString(R.string.sound_enhancement))
         controls.addView(boostSwitch, -1, -2)
         val compare = row()
         fun mode(title: String, action: String) = label(title, 14, textPrimary, true).apply {
@@ -256,6 +261,20 @@ class MainActivity : AppCompatActivity() {
         originalButton = mode("Original", VolumeBoostService.ACTION_ORIGINAL)
         enhancedButton = mode("Enhanced", VolumeBoostService.ACTION_ENHANCED)
         controls.addView(compare, -1, -2)
+        controls.addView(space(14))
+        controls.addView(View(this).apply { setBackgroundColor(chip) }, -1, dp(1))
+        usbSwitch = audioSwitch("Auto bypass on USB").apply {
+            isChecked = prefs.getBoolean(VolumeBoostService.KEY_USB_BYPASS, false)
+            setOnClickListener {
+                val bypass = isChecked
+                prefs.edit { putBoolean(VolumeBoostService.KEY_USB_BYPASS, bypass) }
+                if (boostEnabled()) startBoostService()
+                updateOutputStatus()
+            }
+        }
+        controls.addView(usbSwitch, -1, -2)
+        usbHint = label("", 13, textSecondary, false)
+        controls.addView(usbHint, -1, -2)
         if (isTv) {
             controls.addView(space(24))
             controls.addView(label(getString(R.string.tv_remote_hint), 16, textSecondary, false))
@@ -471,20 +490,31 @@ class MainActivity : AppCompatActivity() {
         updateBoostToggle(enabled)
         val engine = VolumeBoostService.status.value
         val running = enabled && engine?.route == route && engine.active
-        val original = enabled && engine?.original == true
+        val original = enabled && engine?.route == route && engine.original
+        val usbActive = original && engine.usbBypass
+        val modesEnabled = enabled && !usbActive
+        levelCaption.text = if (original) "SAVED" else "BOOST"
+        usbHint.text = when {
+            usbActive -> engine.usbNote
+            !enabled -> "PureWave effects are off. This setting applies when enhancement is on."
+            Build.VERSION.SDK_INT < 33 -> "Bypass EQ and boost on all outputs while USB audio is connected."
+            usbSwitch.isChecked -> "Waiting for USB audio. Your music app controls bit-perfect playback."
+            else -> "Bypass EQ and boost for USB audio. Your music app controls bit-perfect playback."
+        }
         fun style(button: TextView, selected: Boolean) {
-            if (button.background != null && button.isEnabled == enabled && button.isSelected == selected) return
-            button.isEnabled = enabled
+            if (button.background != null && button.isEnabled == modesEnabled && button.isSelected == selected) return
+            button.isEnabled = modesEnabled
             button.isSelected = selected
             button.background = rounded(if (selected) accent else chip, 18)
             button.setTextColor(if (selected) bg else textSecondary)
-            button.alpha = if (enabled) 1f else 0.5f
+            button.alpha = if (modesEnabled || selected) 1f else 0.5f
         }
         style(originalButton, original)
         style(enhancedButton, running)
         dial.active = running
         badge.text = when {
             !enabled -> "Off"
+            usbActive -> "USB bypass"
             original -> "Original"
             running -> "●  Active"
             engine == null || engine.route != route -> "Starting"
@@ -494,6 +524,7 @@ class MainActivity : AppCompatActivity() {
         badge.background = rounded(if (running) 0xff10332f.toInt() else chip, 24)
         statusText.text = when {
             !enabled -> "Effects off"
+            usbActive -> "USB bypass • EQ and boost off"
             original -> "Bypassed • Boost setting saved"
             engine == null -> "Waiting for audio service…"
             engine.route != route -> "Switching output…"
