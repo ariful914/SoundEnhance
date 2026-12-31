@@ -76,16 +76,25 @@ enum class AudioRoute(val label: String, val maxDb: Int) {
             val connected = runCatching {
                 am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
             }.getOrDefault(emptyList())
-            val route = when {
-                connected.isEmpty() -> UNKNOWN
-                connected.all { it.type in hdmi } -> HDMI
-                connected.all {
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                } -> SPEAKER
-                else -> UNKNOWN
-            }
+            val route = classifyConnected(connected.map { it.type })
             return MediaOutput(route, connected.firstOrNull { it.type in usb }?.id, connectionOnly = true)
+        }
+
+        // Some TVs list a telephony transmit port alongside the actual media output.
+        // A connected headset alone still cannot establish a higher safe boost limit.
+        internal fun classifyConnected(types: List<Int>): AudioRoute {
+            var result: AudioRoute? = null
+            for (type in types) {
+                val candidate = when (type) {
+                    AudioDeviceInfo.TYPE_TELEPHONY -> continue
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> SPEAKER
+                    in hdmi -> HDMI
+                    else -> return UNKNOWN
+                }
+                if (result != null && result != candidate) return UNKNOWN
+                result = candidate
+            }
+            return result ?: UNKNOWN
         }
 
         internal fun classify(types: List<Int>): AudioRoute {

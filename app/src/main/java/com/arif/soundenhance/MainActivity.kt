@@ -8,7 +8,6 @@ import androidx.appcompat.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -40,11 +39,7 @@ import androidx.core.content.edit
 
 
 class MainActivity : AppCompatActivity() {
-    private val isTv by lazy {
-        (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
-            Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-    }
+    private val isTv by lazy { isTelevision() }
     private val prefs by lazy { getSharedPreferences(PREFERENCES, MODE_PRIVATE) }
     private lateinit var audioManager: AudioManager
     private lateinit var outputText: TextView
@@ -234,12 +229,13 @@ class MainActivity : AppCompatActivity() {
         copy.addView(statusText)
         output.addView(copy, weight())
         controls.addView(output)
-        controls.addView(space(16))
+        controls.addView(space(if (isTv) 10 else 16))
         controls.addView(View(this).apply { setBackgroundColor(chip) }, -1, dp(1))
         controls.addView(space(8))
         fun audioSwitch(title: String) = SwitchCompat(this).apply {
             text = title
             textSize = if (isTv) 19f else 16f
+            if (isTv) setPaddingRelative(dp(10), 0, dp(10), 0)
             setTextColor(textPrimary)
             minHeight = dp(48)
             val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
@@ -248,7 +244,7 @@ class MainActivity : AppCompatActivity() {
         }
         boostSwitch = audioSwitch(getString(R.string.sound_enhancement))
         controls.addView(boostSwitch, -1, -2)
-        val compare = row()
+        val compare = row().apply { setPadding(0, dp(6), 0, 0) }
         fun mode(title: String, action: String) = label(title, 14, textPrimary, true).apply {
             gravity = Gravity.CENTER
             minHeight = dp(48)
@@ -256,12 +252,12 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 if (!isSelected) startBoostService(action)
             }
-            compare.addView(this, weight().apply { setMargins(dp(3), dp(6), dp(3), 0) })
+            compare.addView(this, weight().apply { setMargins(dp(3), 0, dp(3), 0) })
         }
         originalButton = mode("Original", VolumeBoostService.ACTION_ORIGINAL)
         enhancedButton = mode("Enhanced", VolumeBoostService.ACTION_ENHANCED)
         controls.addView(compare, -1, -2)
-        controls.addView(space(14))
+        controls.addView(space(if (isTv) 8 else 14))
         controls.addView(View(this).apply { setBackgroundColor(chip) }, -1, dp(1))
         usbSwitch = audioSwitch("Auto bypass on USB").apply {
             isChecked = prefs.getBoolean(VolumeBoostService.KEY_USB_BYPASS, false)
@@ -276,9 +272,9 @@ class MainActivity : AppCompatActivity() {
         usbHint = label("", 13, textSecondary, false)
         controls.addView(usbHint, -1, -2)
         if (isTv) {
-            controls.addView(space(24))
-            controls.addView(label(getString(R.string.tv_remote_hint), 16, textSecondary, false))
-            cards.addView(controls, weight().apply { height = LinearLayout.LayoutParams.MATCH_PARENT })
+            controls.addView(space(6))
+            controls.addView(label(getString(R.string.tv_remote_hint), 12, textSecondary, false))
+            cards.addView(controls, weight())
             addRemoteFocus(root)
             seekBar.id = View.generateViewId()
             boostSwitch.id = View.generateViewId()
@@ -362,11 +358,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBoostService(action: String? = null) {
-        try {
-            ContextCompat.startForegroundService(this, Intent(this, VolumeBoostService::class.java).setAction(action))
-        } catch (failure: RuntimeException) {
-            if (failure !is SecurityException && failure !is IllegalStateException) throw failure
-            // Keep the user selection so the next resume can retry.
+        if (!VolumeBoostService.start(this, action)) {
             updateOutputStatus()
             Toast.makeText(this, "Unable to start audio enhancement.", Toast.LENGTH_LONG).show()
         }
@@ -400,7 +392,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun restoreEnhancement() {
         if (!boostEnabled()) return
-        if (VolumeBoostService.status.value == null) {
+        val engine = VolumeBoostService.status.value
+        if (engine == null || (!engine.active && !engine.original)) {
             startBoostService()
             return
         }

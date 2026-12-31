@@ -28,7 +28,7 @@ internal enum class CrystalProfile(val gains: List<Float>) {
             else -> 0f
         }
         if (this != SPEAKER || boostMb <= 200) return base
-        val amount = (boostMb - 200).coerceAtMost(300) / 300f
+        val amount = speakerTrimAmount(boostMb)
         return when (index) {
             0 -> base - 3f * amount
             1 -> base - 2f * amount
@@ -47,13 +47,17 @@ internal enum class CrystalProfile(val gains: List<Float>) {
 
 private fun quietAmount(mediaVolume: Float) = ((0.4f - mediaVolume) / 0.4f).coerceIn(0f, 1f)
 
-// The 125 Hz kick sets the speaker's +1 dB EQ budget. Lift the bands above
-// 177 Hz together, leaving room for the existing quiet-volume vocal boost.
+// Reach full trim at the speaker's +5 dB limit, keeping the kick and low mids in step.
+private fun speakerTrimAmount(boostMb: Int) = (boostMb - 200).coerceIn(0, 300) / 300f
+
+// Only a confirmed speaker gets the extra midrange lift and 125/250 Hz trim.
 internal fun AudioRoute.bandGain(index: Int, boostMb: Int, mediaVolume: Float): Float {
     val gain = profile.bandGain(index, boostMb, mediaVolume)
-    if (this != AudioRoute.SPEAKER || index < 3) return gain
-    val lift = 1f - 0.5f * quietAmount(mediaVolume)
-    return gain + lift
+    if (this != AudioRoute.SPEAKER || index < 2) return gain
+
+    val lift = if (index >= 3) 1f - 0.5f * quietAmount(mediaVolume) else 0f
+    val trim = if (index <= 3) speakerTrimAmount(boostMb) else 0f
+    return gain + lift - trim
 }
 
 // Owned by the audio worker. A new effect or output must receive every band.

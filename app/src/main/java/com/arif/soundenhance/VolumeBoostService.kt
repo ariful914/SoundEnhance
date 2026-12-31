@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
@@ -24,7 +27,9 @@ import android.util.Log
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 
 class VolumeBoostService : Service() {
@@ -35,6 +40,7 @@ class VolumeBoostService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val handler = Handler(audioThread.looper)
     private var foreground = false
+    private var watchingTvWake = false
     private var lastSubmitted: EngineStatus? = null
     private var latestNotification: Notification? = null
     private val showLatest = Runnable {
@@ -51,20 +57,31 @@ class VolumeBoostService : Service() {
     private var fallback = false
     private var original = false
     private var volume = 0.5f
+    private var maxMediaVolume = 0
     private val appliedBands = AppliedBands()
     private var playing = false
 
     private fun updatePlayback() {
-        val active = audioManager.isMusicActive
+        val active = runCatching { audioManager.isMusicActive }.getOrDefault(playing)
         if (active != playing) {
             playing = active
             livePlayback.postValue(active)
         }
     }
 
+    private fun updateVolumeRange() {
+        // A fixed-volume TV can report 100% even when an external receiver is quiet.
+        maxMediaVolume = runCatching {
+            if (audioManager.isVolumeFixed) 0 else audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        }.getOrDefault(0)
+    }
+
     private fun mediaVolume(): Float {
-        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        return if (max > 0) audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max else 0.5f
+        if (maxMediaVolume <= 0) return 0.5f
+        return runCatching {
+            val index = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            index.coerceIn(0, maxMediaVolume).toFloat() / maxMediaVolume
+        }.getOrDefault(volume)
     }
 
     private val volumeChange = Runnable {
@@ -78,7 +95,7 @@ class VolumeBoostService : Service() {
     }
     private val volumeObserver = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) {
-            if (!started || !playing || original || fallback) return
+            if (!started || !playing || original || fallback || maxMediaVolume <= 0) return
             handler.removeCallbacks(volumeChange)
             handler.postDelayed(volumeChange, 120)
         }
@@ -86,10 +103,7 @@ class VolumeBoostService : Service() {
 
     private val playback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
-            if (started) {
-                handler.removeCallbacks(monitor)
-                handler.postDelayed(monitor, 250)
-            }
+            if (started) scheduleCheck(250L)
         }
     }
 
@@ -108,35 +122,59 @@ class VolumeBoostService : Service() {
         }
     }
 
+    // Coalesce callback bursts without letting later events postpone an earlier check.
+    private var nextCheckAt = Long.MAX_VALUE
+
+    private fun scheduleCheck(delayMs: Long) {
+        val at = SystemClock.uptimeMillis() + delayMs
+        if (at >= nextCheckAt) return
+        nextCheckAt = at
+        handler.removeCallbacks(monitor)
+        handler.postAtTime(monitor, at)
+    }
+
     // Output selection can change without a device being plugged in or removed.
     private val monitor = object : Runnable {
         override fun run() {
+            nextCheckAt = Long.MAX_VALUE
             if (!started) return
             updatePlayback()
             val current = AudioRoute.detect(audioManager)
-            val changed = current != mediaOutput
-            if (changed) refresh(current)
-            if (!playing) return
-            if (original || changed) {
-                handler.postDelayed(this, 4000L)
-                return
-            }
-            val effect = if (fallback) enhancer else dynamics
-            val healthy = runCatching {
-                effect?.let { it.hasControl() && it.enabled } == true
-            }
-                .getOrDefault(defaultValue = false)
-            if (!healthy && !ramping) {
-                releaseEffects()
-                appliedMb = 0
+            if (current != mediaOutput) {
                 refresh(current)
-            } else volumeChange.run()
-            handler.postDelayed(this, if (dynamics == null && enhancer == null) 30000L else 4000L)
+            } else if (!original && !ramping) {
+                // Check once even when idle after boot or standby. Only playback needs polling.
+                val effect = if (fallback) enhancer else dynamics
+                val healthy = runCatching {
+                    effect?.let { it.hasControl() && it.enabled } == true
+                }.getOrDefault(false)
+                if (healthy) {
+                    volumeChange.run()
+                } else {
+                    releaseEffects()
+                    appliedMb = 0
+                    refresh(current)
+                }
+            }
+            if (playing) {
+                val unavailable = !original && dynamics == null && enhancer == null
+                scheduleCheck(if (unavailable) 30000L else 4000L)
+            }
         }
     }
     private var ramping = false
     private var configuredRoute: AudioRoute? = null
     private var started = false
+
+    // Registered on the audio worker while the TV service is running. Standby is not a reboot.
+    private val wakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!started || intent.action != Intent.ACTION_SCREEN_ON) return
+            updateVolumeRange()
+            // HDMI negotiation can finish a little after the screen becomes interactive.
+            scheduleCheck(500L)
+        }
+    }
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { if (started) checkRoute() }
@@ -146,18 +184,27 @@ class VolumeBoostService : Service() {
     private fun checkRoute() {
         val current = AudioRoute.detect(audioManager)
         if (current != mediaOutput) refresh(current)
-        handler.removeCallbacks(monitor)
-        handler.postDelayed(monitor, 500)
+        scheduleCheck(500L)
     }
 
     override fun onCreate() {
         super.onCreate()
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         createNotificationChannel()
+    }
+
+    private fun observeAudio() {
         audioManager.registerAudioDeviceCallback(deviceCallback, handler)
         audioManager.registerAudioPlaybackCallback(playback, handler)
         contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volumeObserver)
         prefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        if (isTelevision()) {
+            ContextCompat.registerReceiver(
+                this, wakeReceiver, IntentFilter(Intent.ACTION_SCREEN_ON),
+                null, handler, ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            watchingTvWake = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -196,6 +243,7 @@ class VolumeBoostService : Service() {
                 stopSelfResult(startId)
                 return START_NOT_STICKY
             }
+            observeAudio()
         }
         handler.post {
             val currentOutput = AudioRoute.detect(audioManager)
@@ -210,8 +258,7 @@ class VolumeBoostService : Service() {
                 prefs.edit { putInt(output.key, output.limit(current + delta)) }
                 if (mediaOutput == currentOutput && (enhancer != null || dynamics != null)) return@post
             }
-            handler.removeCallbacks(monitor)
-            handler.postDelayed(monitor, 4000)
+            scheduleCheck(4000L)
             if (action == null && mediaOutput == currentOutput && !original && !bypass &&
                 (dynamics != null || enhancer != null)
             ) {
@@ -224,13 +271,16 @@ class VolumeBoostService : Service() {
     }
 
     override fun onDestroy() {
-        foreground = false
+        if (foreground) {
+            foreground = false
+            if (watchingTvWake) unregisterReceiver(wakeReceiver)
+            audioManager.unregisterAudioPlaybackCallback(playback)
+            audioManager.unregisterAudioDeviceCallback(deviceCallback)
+            contentResolver.unregisterContentObserver(volumeObserver)
+            prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        }
         main.removeCallbacksAndMessages(null)
-        audioManager.unregisterAudioPlaybackCallback(playback)
-        contentResolver.unregisterContentObserver(volumeObserver)
-        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
         liveStatus.value = null
-        audioManager.unregisterAudioDeviceCallback(deviceCallback)
         handler.removeCallbacksAndMessages(null)
         handler.post {
             started = false
@@ -271,7 +321,7 @@ class VolumeBoostService : Service() {
             }
         }.getOrNull()
         return when (supported) {
-            true -> "Bit-perfect USB supported. Enable it in your music app."
+            true -> "Android offers bit-perfect mode for this USB output. Select a matching format in your music app."
             false -> "Android reports no bit-perfect mode for this USB output."
             null -> "Bit-perfect USB support could not be determined."
         }
@@ -293,6 +343,7 @@ class VolumeBoostService : Service() {
             publish(output, if (usbBypass) "USB bypass • EQ and boost off" else "Original • PureWave bypassed")
             return
         }
+        updateVolumeRange()
         volume = mediaVolume()
         if (changed) {
             appliedMb = 0
@@ -402,6 +453,11 @@ class VolumeBoostService : Service() {
                 check(dp.hasControl())
                 dp.enabled = false
             }
+            // On the way down, lower input before relaxing the bass cuts. On the way up,
+            // apply those cuts first. Neither transition briefly adds gain above the step.
+            if (!initializing && gainMb < appliedMb) {
+                dp.setInputGainAllChannelsTo(profile.inputGain(gainMb))
+            }
             // Only send changed bands across the audio service boundary.
             appliedBands.update(route, gainMb, volume, initializing) { index, gain ->
                 dp.setPreEqBandAllChannelsTo(
@@ -413,7 +469,7 @@ class VolumeBoostService : Service() {
                     ),
                 )
             }
-            if (initializing || gainMb != appliedMb) {
+            if (initializing || gainMb > appliedMb) {
                 dp.setInputGainAllChannelsTo(profile.inputGain(gainMb))
             }
             if (initializing || gainMb == targetMb) {
@@ -489,6 +545,19 @@ class VolumeBoostService : Service() {
     }
 
     companion object {
+        internal fun start(context: Context, action: String? = null): Boolean {
+            val intent = Intent(context, VolumeBoostService::class.java).setAction(action)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (failure: RuntimeException) {
+                if (failure !is SecurityException && failure !is IllegalStateException) throw failure
+                // Leave the saved preference intact so a visible app launch can retry.
+                Log.w("VolumeBoostService", "Service start denied", failure)
+                false
+            }
+        }
+
         // Serialize teardown and initialization even across rapid service restarts.
         private val audioThread by lazy { HandlerThread("PureWaveAudio").apply { start() } }
         internal const val ACTION_REFRESH_NOTIFICATION = "com.arif.soundenhance.action.REFRESH_NOTIFICATION"

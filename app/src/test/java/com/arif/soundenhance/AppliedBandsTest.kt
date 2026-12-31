@@ -21,9 +21,14 @@ class AppliedBandsTest {
     @Test fun speakerRampOnlyWritesChangedBassBands() {
         assertEquals(10, changes(0, initializing = true).size)
         assertEquals(emptyList<Int>(), changes(200))
-        assertEquals(listOf(0, 1), changes(250))
-        assertEquals(emptyList<Int>(), changes(250))
-        assertEquals(listOf(0, 1), changes(200))
+        val trimmedBands = listOf(0, 1, 2, 3)
+        for (ramp in listOf(250..500 step 50, 450 downTo 200 step 50)) {
+            for (mb in ramp) {
+                assertEquals(trimmedBands, changes(mb))
+                assertEquals(emptyList<Int>(), changes(mb))
+            }
+        }
+        assertEquals(emptyList<Int>(), changes(150))
     }
 
     @Test fun speakerLiftRefreshesWhenEnteringQuietVolumeOrLosingRouteConfirmation() {

@@ -93,7 +93,21 @@ class CrystalProfileTest {
         }
     }
 
-    @Test fun speakerBassTrimIsGradualAndLeavesKickAndVocalsAlone() {
+    @Test fun speakerTrimOnlyReducesTheFourLowestBandsAboveTwoDb() {
+        val speaker = AudioRoute.SPEAKER
+        for (volume in listOf(0f, 0.2f, 0.5f, 0.85f, 1f)) {
+            val fullTrim = listOf(3f, 2f, 1f, 1f)
+            for (index in speaker.profile.gains.indices) {
+                val initial = speaker.bandGain(index, 0, volume)
+                for (mb in 0..500 step 50) {
+                    val trim = fullTrim.getOrElse(index) { 0f } * (mb - 200).coerceAtLeast(0) / 300f
+                    assertEquals(initial - trim, speaker.bandGain(index, mb, volume), 0.001f)
+                }
+            }
+        }
+    }
+
+    @Test fun baseProfileOnlyTrimsTheTwoDeepestBassBands() {
         val speaker = CrystalProfile.SPEAKER
         for (index in speaker.gains.indices) {
             val base = speaker.gains[index]

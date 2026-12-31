@@ -27,6 +27,23 @@ class AudioRouteTest {
         assertEquals(CrystalProfile.HDMI, AudioRoute.HDMI.profile)
     }
 
+    @Test fun legacyTvDisregardsTelephonyWithoutGuessingTheMediaRoute() {
+        val telephony = AudioDeviceInfo.TYPE_TELEPHONY
+        val speaker = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        val hdmi = AudioDeviceInfo.TYPE_HDMI_ARC
+        val usb = AudioDeviceInfo.TYPE_USB_HEADSET
+        val bluetooth = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        fun connected(vararg types: Int) = AudioRoute.classifyConnected(types.toList())
+
+        assertEquals(AudioRoute.SPEAKER, connected(speaker, telephony))
+        assertEquals(AudioRoute.HDMI, connected(telephony, hdmi))
+        assertEquals(AudioRoute.UNKNOWN, connected(telephony))
+        assertEquals(AudioRoute.UNKNOWN, connected(speaker, hdmi, telephony))
+        assertEquals(AudioRoute.UNKNOWN, connected(usb, telephony))
+        assertEquals(AudioRoute.UNKNOWN, connected(bluetooth, speaker))
+        assertEquals(AudioRoute.UNKNOWN, connected())
+    }
+
     @Test fun ambiguousOutputsUseConservativeLimits() {
         val bluetooth = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
         val usb = AudioDeviceInfo.TYPE_USB_HEADSET

@@ -16,6 +16,11 @@ class BoostDial(context: Context) : View(context) {
     private var fraction = 0f
     private var target = -1f
     private var transition: ValueAnimator? = null
+    private var tickPositions = FloatArray(0)
+    private val waveLines = FloatArray(17 * 4)
+    // Precompute each bar's phase so an entire frame needs just one sine/cosine pair.
+    private val barSin = FloatArray(17) { sin((it - 8) * 1.16f) }
+    private val barCos = FloatArray(17) { cos((it - 8) * 1.16f) }
     private var waveVisible = false
     private val pulse = object : Runnable {
         override fun run() {
@@ -38,7 +43,10 @@ class BoostDial(context: Context) : View(context) {
         }
 
     fun setLevel(db: Int, max: Int) {
-        limit = max
+        if (limit != max) {
+            limit = max
+            if (!bounds.isEmpty) updateTicks()
+        }
         val end = db.toFloat() / max
         if (target == end) {
             invalidate()
@@ -73,13 +81,37 @@ class BoostDial(context: Context) : View(context) {
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        val r = min(w,h) * .43f
-        bounds.set(w/2f-r,h/2f-r,w/2f+r,h/2f+r)
-        gradient = LinearGradient(bounds.left,0f,bounds.right,0f,0xff52e5ff.toInt(),0xff9283ff.toInt(),Shader.TileMode.CLAMP)
+        val r = min(w, h) * .43f
+        bounds.set(w / 2f - r, h / 2f - r, w / 2f + r, h / 2f + r)
+        if (bounds.isEmpty) return
+        gradient = LinearGradient(
+            bounds.left, 0f, bounds.right, 0f,
+            0xff52e5ff.toInt(), 0xff9283ff.toInt(), Shader.TileMode.CLAMP,
+        )
+        for (index in barSin.indices) {
+            val x = bounds.centerX() + (index - 8) * r * .077f
+            waveLines[index * 4] = x
+            waveLines[index * 4 + 2] = x
+        }
+        updateTicks()
+    }
+
+    private fun updateTicks() {
+        val r = bounds.width() / 2
+        val centerX = bounds.centerX()
+        val centerY = bounds.centerY()
+        tickPositions = FloatArray((limit + 1) * 2)
+        for (tick in 0..limit) {
+            val angle = Math.toRadians(135.0 + tick * 270.0 / limit)
+            val offset = tick * 2
+            tickPositions[offset] = centerX + r * 1.12f * cos(angle).toFloat()
+            tickPositions[offset + 1] = centerY + r * 1.12f * sin(angle).toFloat()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
-        val r = bounds.width()/2
+        if (bounds.isEmpty) return
+        val r = bounds.width() / 2
         val cx = bounds.centerX()
         val cy = bounds.centerY()
         paint.style = Paint.Style.STROKE
@@ -90,10 +122,10 @@ class BoostDial(context: Context) : View(context) {
         canvas.drawArc(bounds,135f,270f*fraction,false,paint)
         paint.shader = null
         paint.style = Paint.Style.FILL
+        paint.color = 0xff8191ae.toInt()
         for (i in 0..limit) {
-            val a = Math.toRadians(135.0 + i * 270.0 / limit)
-            paint.color = 0xff8191ae.toInt()
-            canvas.drawCircle(cx+r*1.12f*cos(a).toFloat(),cy+r*1.12f*sin(a).toFloat(),r*.016f,paint)
+            val offset = i * 2
+            canvas.drawCircle(tickPositions[offset], tickPositions[offset + 1], r * .016f, paint)
         }
         val a = Math.toRadians(135.0 + fraction * 270.0)
         paint.color = Color.WHITE
@@ -104,12 +136,16 @@ class BoostDial(context: Context) : View(context) {
         val phase = if (active && playing && ValueAnimator.areAnimatorsEnabled()) {
             (android.os.SystemClock.uptimeMillis() % 1900L) * (6.283185f / 1900f)
         } else 0f
-        for (i in -8..8) {
-            val x = cx+i*r*.077f
-            val y = cy+r*.69f
-            val h = r*(.024f+(.11f-.011f*abs(i))*abs(sin(phase+i*1.16f)))
-            canvas.drawLine(x,y-h,x,y+h,paint)
+        val phaseSin = sin(phase)
+        val phaseCos = cos(phase)
+        val y = cy + r * .69f
+        for (i in barSin.indices) {
+            val wave = abs(phaseSin * barCos[i] + phaseCos * barSin[i])
+            val h = r * (.024f + (.11f - .011f * abs(i - 8)) * wave)
+            waveLines[i * 4 + 1] = y - h
+            waveLines[i * 4 + 3] = y + h
         }
+        canvas.drawLines(waveLines, paint)
         paint.shader = null
     }
 
