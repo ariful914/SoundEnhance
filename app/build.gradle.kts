@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -14,28 +12,34 @@ android {
         applicationId = "com.arif.soundenhance"
         minSdk = 28
         targetSdk = 37
-        versionCode = 12
-        versionName = "1.12"
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 13
+        versionName = "1.13"
     }
 
-    // Opt in locally for Android Studio Run. Preserve injected distribution signing.
-    val localProperties = Properties()
-    rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use {
-        localProperties.load(it)
+    buildFeatures {
+        buildConfig = true
     }
-    if (localProperties.getProperty("purewave.localReleaseSigning").toBoolean() &&
-        !providers.gradleProperty("android.injected.signing.store.file").isPresent
-    ) {
-        buildTypes.named("release") {
+
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".local"
+        }
+        release {
+            optimization {
+                enable = true
+            }
+        }
+        create("localRelease") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".local"
             signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 
@@ -45,6 +49,4 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.material)
     testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
-    androidTestImplementation(libs.androidx.junit)
 }

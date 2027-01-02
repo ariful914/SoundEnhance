@@ -148,8 +148,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(7), dp(12), dp(7))
         }
         header.addView(badge)
-        header.addView(AppUpdater(this, accent, chip, bg).button,
-            LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        if (BuildConfig.BUILD_TYPE == "release") {
+            header.addView(AppUpdater(this, accent, chip, bg).button,
+                LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        }
         root.addView(header, 0)
         content.addView(space(if (isTv) 10 else 18))
         val cards = LinearLayout(this).apply {
